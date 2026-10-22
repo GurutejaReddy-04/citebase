@@ -8,15 +8,14 @@ import hashlib
 import logging
 import secrets
 from dataclasses import dataclass
-from typing import Optional
-
-from fastapi import Depends, HTTPException, Request, Security, status
-from fastapi.security import APIKeyHeader
-from sqlalchemy.orm import Session
 
 from config import AUTH_ENABLED, BOOTSTRAP_API_KEY, DEFAULT_RATE_LIMIT_RPM, ENV
-from database import get_db
+from database import SessionLocal
+from fastapi import Depends, HTTPException, Request, Security, status
+from fastapi.security import APIKeyHeader
 from models import ApiKey, Tenant
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +25,13 @@ api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 @dataclass
 class TenantContext:
     """Represents the authenticated tenant context for a request."""
+
     tenant_id: str
     tenant_name: str
     api_key_id: str
     key_prefix: str
     rate_limit_rpm: int
+    is_admin: bool = False
 
     @property
     def is_legacy_tenant(self) -> bool:
@@ -85,7 +86,7 @@ class TenantContext:
             return f"{prefix_base}{prefix}.{name_hash}"
         return f"t_{tid}.{name_hash}"
 
-    def get_legacy_scoped_collection_name(self, raw_collection_name: str) -> Optional[str]:
+    def get_legacy_scoped_collection_name(self, raw_collection_name: str) -> str | None:
         """
         Fallback for seeded legacy collections. Returns None for modern 32-char tenants
         to strictly prevent cross-tenant legacy fallback hijacking.
@@ -95,9 +96,9 @@ class TenantContext:
         clean_name = raw_collection_name.strip()
         return f"t_{self.tenant_id[:12]}_{clean_name}"
 
-    def get_pre_migration_scoped_collection_name(self, raw_collection_name: str) -> Optional[str]:
+    def get_pre_migration_scoped_collection_name(self, raw_collection_name: str) -> str | None:
         """
-        Compatibility resolver for collections created under prior v6 scheme (Oct 2026):
+        Compatibility resolver for collections created under prior v6 scheme:
         - Tenant IDs with length 33-36 chars were direct: 't_{tid}_{clean_name}'
         - Tenant IDs > 36 chars used: 't_{tid[:24] + sha256[:8]}_{clean_name}'
         Returns the v6 physical collection name if len(tenant_id) > 32, otherwise None.
@@ -132,7 +133,7 @@ def hash_api_key(raw_key: str) -> str:
 def generate_api_key() -> tuple[str, str, str]:
     """
     Generate a cryptographically secure, high-entropy API key.
-    
+
     Returns:
         tuple[raw_key, key_hash, key_prefix]:
         - raw_key: The plaintext token (256-bit entropy via secrets.token_urlsafe(32))
@@ -148,26 +149,26 @@ def generate_api_key() -> tuple[str, str, str]:
 
 def extract_api_key_from_request(
     request: Request,
-    header_key: Optional[str] = Security(api_key_header),
-) -> Optional[str]:
+    header_key: str | None = Security(api_key_header),
+) -> str | None:
     """Extract API key from X-API-Key or Authorization Bearer header."""
     if header_key:
         return header_key.strip()
-    
+
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
         return auth_header[7:].strip()
-    
+
     return None
 
 
 def get_current_tenant(
     request: Request,
-    api_key: Optional[str] = Depends(extract_api_key_from_request),
-    db: Session = Depends(get_db),
+    api_key: str | None = Depends(extract_api_key_from_request),
 ) -> TenantContext:
     """
     FastAPI security dependency to authenticate and resolve the tenant context.
+    Uses a short-lived DB session so connections are released before route execution.
     Raises HTTP 401 if key is missing, invalid, or inactive.
     """
     if not AUTH_ENABLED:
@@ -178,6 +179,7 @@ def get_current_tenant(
             api_key_id="dev_key_id",
             key_prefix="sk_live_dev",
             rate_limit_rpm=DEFAULT_RATE_LIMIT_RPM,
+            is_admin=True,
         )
 
     if not api_key:
@@ -188,47 +190,104 @@ def get_current_tenant(
         )
 
     key_hash = hash_api_key(api_key)
-    api_key_record = (
+    with SessionLocal() as db:
+        api_key_record = db.query(ApiKey).filter(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True)).first()
+
+        if not api_key_record:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked API Key.",
+                headers={"WWW-Authenticate": "ApiKey"},
+            )
+
+        tenant = db.query(Tenant).filter(Tenant.id == api_key_record.tenant_id, Tenant.is_active.is_(True)).first()
+        if not tenant:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tenant account is suspended or inactive.",
+            )
+
+        context = TenantContext(
+            tenant_id=tenant.id,
+            tenant_name=tenant.name,
+            api_key_id=api_key_record.id,
+            key_prefix=api_key_record.key_prefix,
+            rate_limit_rpm=api_key_record.rate_limit_rpm,
+            is_admin=bool(api_key_record.is_admin),
+        )
+
+    return context
+
+
+def _recover_default_org_admin_if_locked_out(db: Session) -> None:
+    """Promote the active default_org bootstrap key when an upgraded DB has zero active admins."""
+    has_active_admin = (
+        db.query(ApiKey.id).filter(ApiKey.is_admin.is_(True), ApiKey.is_active.is_(True)).first() is not None
+    )
+    if has_active_admin:
+        return
+
+    default_tenant = db.query(Tenant).filter(Tenant.name == "default_org", Tenant.is_active.is_(True)).first()
+    if default_tenant is None:
+        return
+
+    base_filter = (
+        ApiKey.tenant_id == default_tenant.id,
+        ApiKey.is_active.is_(True),
+        ApiKey.id != "dev_key_id",
+    )
+    candidate: ApiKey | None = None
+    if BOOTSTRAP_API_KEY:
+        bootstrap_hash = hash_api_key(BOOTSTRAP_API_KEY)
+        candidate = db.query(ApiKey).filter(*base_filter, ApiKey.key_hash == bootstrap_hash).first()
+
+    if candidate is None:
+        candidate = (
+            db.query(ApiKey)
+            .filter(*base_filter, ApiKey.name == "Default Master API Key")
+            .order_by(ApiKey.created_at.asc(), ApiKey.id.asc())
+            .first()
+        )
+
+    if candidate is None:
+        candidate = db.query(ApiKey).filter(*base_filter).order_by(ApiKey.created_at.asc(), ApiKey.id.asc()).first()
+
+    if candidate is None:
+        return
+
+    promoted = (
         db.query(ApiKey)
-        .filter(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True))
-        .first()
+        .filter(
+            ApiKey.id == candidate.id,
+            ApiKey.is_active.is_(True),
+            ~select(1).where(ApiKey.is_admin.is_(True), ApiKey.is_active.is_(True)).exists(),
+        )
+        .update({ApiKey.is_admin: True}, synchronize_session=False)
     )
-
-    if not api_key_record:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or revoked API Key.",
-            headers={"WWW-Authenticate": "ApiKey"},
+    if promoted:
+        db.commit()
+        db.expire_all()
+        logger.warning(
+            "Promoted existing default_org key '%s' (%s...) to admin because no active admin keys existed.",
+            candidate.id,
+            candidate.key_prefix,
         )
 
-    tenant = db.query(Tenant).filter(Tenant.id == api_key_record.tenant_id, Tenant.is_active.is_(True)).first()
-    if not tenant:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Tenant account is suspended or inactive.",
-        )
 
-    return TenantContext(
-        tenant_id=tenant.id,
-        tenant_name=tenant.name,
-        api_key_id=api_key_record.id,
-        key_prefix=api_key_record.key_prefix,
-        rate_limit_rpm=api_key_record.rate_limit_rpm,
-    )
-
-
-def bootstrap_default_tenant(db: Session) -> Optional[str]:
+def bootstrap_default_tenant(db: Session) -> str | None:
     """
-    Bootstrap initial default tenant and API key if database is empty.
-    
-    Security check: Only prints raw API key to logs when ENV == 'development'.
+    Bootstrap initial default tenant and admin master API key if no non-dev tenants exist.
+
+    Security check: Only prints raw API key prefix to logs when ENV == 'development'.
     """
-    tenant_count = db.query(Tenant).count()
-    if tenant_count > 0:
+    if db.query(Tenant).filter(Tenant.name == "default_org").first() is not None:
+        _recover_default_org_admin_if_locked_out(db)
+        return None
+    if db.query(Tenant).filter(Tenant.id != "dev_tenant").count() > 0:
         return None
 
     logger.info("Database is empty. Bootstrapping default initial tenant...")
-    
+
     default_tenant = Tenant(
         name="default_org",
         is_active=True,
@@ -247,6 +306,7 @@ def bootstrap_default_tenant(db: Session) -> Optional[str]:
         name="Default Master API Key",
         rate_limit_rpm=DEFAULT_RATE_LIMIT_RPM,
         is_active=True,
+        is_admin=True,
     )
     db.add(api_key_record)
     db.commit()
@@ -260,3 +320,37 @@ def bootstrap_default_tenant(db: Session) -> Optional[str]:
         logger.info("Default tenant initialized. (Raw key printing suppressed in non-dev environment).")
 
     return raw_key
+
+
+def bootstrap_dev_tenant(db: Session) -> None:
+    """Idempotently ensure the development fallback tenant and disabled FK placeholder key exist."""
+    tenant = db.query(Tenant).filter(Tenant.id == "dev_tenant").first()
+    if not tenant:
+        tenant = Tenant(
+            id="dev_tenant",
+            name="Development Tenant",
+            is_active=True,
+        )
+        db.add(tenant)
+        db.flush()
+    else:
+        tenant.is_active = True
+
+    dev_key = db.query(ApiKey).filter(ApiKey.id == "dev_key_id").first()
+    if not dev_key:
+        dev_key = ApiKey(
+            id="dev_key_id",
+            tenant_id="dev_tenant",
+            key_hash=hash_api_key(secrets.token_urlsafe(32)),
+            key_prefix="sk_live_dev",
+            name="Development Fallback Key",
+            rate_limit_rpm=DEFAULT_RATE_LIMIT_RPM,
+            is_active=False,
+            is_admin=False,
+        )
+        db.add(dev_key)
+    else:
+        dev_key.is_active = False
+        dev_key.is_admin = False
+
+    db.commit()

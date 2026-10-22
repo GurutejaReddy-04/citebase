@@ -40,7 +40,13 @@ def db_session():
         db.close()
 
 
-def create_test_tenant_and_key(db_session, tenant_name: str, rpm: int = 60, custom_id: str | None = None) -> tuple[Tenant, str]:
+def create_test_tenant_and_key(
+    db_session,
+    tenant_name: str,
+    rpm: int = 60,
+    custom_id: str | None = None,
+    is_admin: bool = False,
+) -> tuple[Tenant, str]:
     """Helper to create a tenant with a dedicated high-entropy API key."""
     tenant = db_session.query(Tenant).filter(Tenant.name == tenant_name).first()
     if not tenant:
@@ -59,6 +65,7 @@ def create_test_tenant_and_key(db_session, tenant_name: str, rpm: int = 60, cust
         name=f"Key for {tenant_name}",
         rate_limit_rpm=rpm,
         is_active=True,
+        is_admin=is_admin,
     )
     db_session.add(api_key_rec)
     db_session.commit()
@@ -346,7 +353,7 @@ def test_tenant_collection_scoping_avoids_prefix_collision():
 
 def test_negative_rate_limit_rejected_at_creation(db_session):
     """Verify API-key creation rejects negative and zero rate limits with HTTP 422."""
-    tenant, key = create_test_tenant_and_key(db_session, "tenant_rate_test")
+    _tenant, key = create_test_tenant_and_key(db_session, "tenant_rate_test", is_admin=True)
     client = TestClient(app)
     client.headers.update({"X-API-Key": key})
 

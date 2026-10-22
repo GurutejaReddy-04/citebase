@@ -51,8 +51,8 @@ from werkzeug.utils import secure_filename
 from auth import (
     TenantContext,
     bootstrap_default_tenant,
+    bootstrap_dev_tenant,
     generate_api_key,
-    get_current_tenant,
 )
 from cache import (
     get_cached_response,
@@ -62,6 +62,7 @@ from cache import (
 )
 from config import (
     ALLOWED_ORIGINS,
+    AUTH_ENABLED,
     CHROMA_PATH,
     ENABLE_RERANKER,
     ENABLE_WEB_SEARCH,
@@ -69,7 +70,6 @@ from config import (
     MIN_RELEVANCE_SCORE,
     TOP_K_RESULTS,
     UPLOAD_DIR,
-    WEB_SEARCH_FALLBACK_DISTANCE_THRESHOLD,
     WEB_SEARCH_FALLBACK_THRESHOLD,
     WEB_SEARCH_PROVIDER,
 )
@@ -110,6 +110,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     db = SessionLocal()
     try:
         bootstrap_default_tenant(db)
+        if not AUTH_ENABLED:
+            bootstrap_dev_tenant(db)
     finally:
         db.close()
     yield
@@ -1113,10 +1115,20 @@ def reset_tenant_collections(
         raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
 
 
+def require_admin(tenant: TenantContext = Depends(check_rate_limit)) -> TenantContext:
+    """Enforce admin API key privileges after authentication and rate limiting."""
+    if not tenant.is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required.",
+        )
+    return tenant
+
+
 @app.post("/admin/api-keys", response_model=ApiKeyResponse, summary="Create new API key for tenant")
 def create_api_key(
     req:    CreateApiKeyRequest,
-    tenant: TenantContext = Depends(get_current_tenant),
+    tenant: TenantContext = Depends(require_admin),
     db:     Session       = Depends(get_db),
 ) -> ApiKeyResponse:
     """Generate a new high-entropy 256-bit API key for the calling tenant."""
@@ -1135,6 +1147,7 @@ def create_api_key(
         name=req.name or "API Key",
         rate_limit_rpm=rpm,
         is_active=True,
+        is_admin=False,
     )
     db.add(new_key_record)
     db.commit()
@@ -1150,7 +1163,7 @@ def create_api_key(
 
 @app.get("/admin/api-keys", summary="List active API keys for tenant")
 def list_api_keys(
-    tenant: TenantContext = Depends(get_current_tenant),
+    tenant: TenantContext = Depends(require_admin),
     db:     Session       = Depends(get_db),
 ) -> list[dict[str, Any]]:
     """List metadata of all active API keys for the current tenant."""
