@@ -80,6 +80,7 @@ from generator import generate_answer
 from ingest import ingest_pdf
 from models import ApiKey, DocumentRecord, IngestionTask, QueryLog, generate_uuid, get_utc_now
 from rate_limiter import check_rate_limit
+from redis_client import is_redis_fallback
 from reranker import rerank_documents
 from retriever import retrieve_context
 from tasks import run_background_ingest
@@ -1185,19 +1186,20 @@ def list_api_keys(
 
 
 @app.get("/health", summary="Liveness check (unauthenticated)")
-def health(db: Session = Depends(get_db)) -> dict[str, Any]:
+def health() -> JSONResponse:
     """Check PostgreSQL database, Redis cache, and ChromaDB connectivity."""
     db_ok = False
     cache_ok = False
     chroma_ok = False
     try:
-        db_ok = db.execute(text("SELECT 1")).scalar() == 1
+        with SessionLocal() as db:
+            db_ok = db.execute(text("SELECT 1")).scalar() == 1
     except Exception:
         logger.warning("Database health check failed", exc_info=True)
 
     try:
         redis_client = get_redis_client()
-        cache_ok = bool(redis_client and redis_client.ping())
+        cache_ok = bool(redis_client is not None and not is_redis_fallback() and redis_client.ping())
     except Exception:
         logger.warning("Redis health check failed", exc_info=True)
 
@@ -1208,13 +1210,17 @@ def health(db: Session = Depends(get_db)) -> dict[str, Any]:
     except Exception:
         logger.warning("ChromaDB health check failed", exc_info=True)
 
-    status_str = "ok" if db_ok and cache_ok and chroma_ok else "degraded"
-    return {
-        "status": status_str,
-        "database": db_ok,
-        "cache": cache_ok,
-        "chromadb": chroma_ok,
-    }
+    all_ok = db_ok and cache_ok and chroma_ok
+    status_str = "ok" if all_ok else "degraded"
+    return JSONResponse(
+        status_code=200 if all_ok else 503,
+        content={
+            "status": status_str,
+            "database": db_ok,
+            "cache": cache_ok,
+            "chromadb": chroma_ok,
+        },
+    )
 
 
 # --- static frontend mount ---

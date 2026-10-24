@@ -67,16 +67,24 @@ def test_upload_missing_filename(client):
 
 
 def test_health_chromadb_field(client):
-    """EDGE-011, EDGE-012: Verify /health includes chromadb field and correct boolean checks."""
+    """Verify /health includes chromadb field and honest 200/503 status."""
+    from redis_client import is_redis_fallback
+
     response = client.get("/health")
-    assert response.status_code == 200
     data = response.json()
     assert "chromadb" in data
     assert "database" in data
     assert "cache" in data
     assert data["chromadb"] is True
     assert data["database"] is True
-    assert data["status"] in ("ok", "degraded")
+    if is_redis_fallback():
+        assert response.status_code == 503
+        assert data["status"] == "degraded"
+        assert data["cache"] is False
+    else:
+        assert response.status_code == 200
+        assert data["status"] == "ok"
+        assert data["cache"] is True
 
 
 def test_rate_limiter_fallback(monkeypatch):

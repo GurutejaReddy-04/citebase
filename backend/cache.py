@@ -10,7 +10,6 @@ import logging
 import re
 from typing import Any, Optional
 
-import redis
 from config import CACHE_ENABLED, CACHE_TTL_SECONDS, WEB_SEARCH_PROVIDER
 from redis_client import get_redis_client
 
@@ -78,6 +77,8 @@ def get_cached_response(
 
     try:
         r = get_redis_client()
+        if r is None:
+            return None
         key = build_cache_key(
             tenant_id,
             question,
@@ -117,6 +118,8 @@ def set_cached_response(
 
     try:
         r = get_redis_client()
+        if r is None:
+            return False
         key = build_cache_key(
             tenant_id,
             question,
@@ -142,6 +145,8 @@ def invalidate_tenant_cache(tenant_id: str) -> int:
     """
     try:
         r = get_redis_client()
+        if r is None:
+            return 0
         pattern = f"rag_cache:{tenant_id}:*"
         cursor = 0
         deleted_count = 0

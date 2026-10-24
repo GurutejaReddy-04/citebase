@@ -383,11 +383,20 @@ def test_delete_collection_success():
 
 
 def test_health_endpoint():
-    """Verify GET /health returns service status and dependency checks."""
+    """Verify GET /health returns honest service status and dependency checks."""
+    from redis_client import is_redis_fallback
+
     response = client.get("/health")
-    assert response.status_code == 200
     data = response.json()
-    assert data["status"] in ("ok", "degraded")
     assert "database" in data
     assert "cache" in data
+    assert "chromadb" in data
+    if is_redis_fallback():
+        assert response.status_code == 503
+        assert data["status"] == "degraded"
+        assert data["cache"] is False
+    else:
+        assert response.status_code == 200
+        assert data["status"] == "ok"
+        assert data["cache"] is True
 
