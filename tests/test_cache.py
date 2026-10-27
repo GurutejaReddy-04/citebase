@@ -1,5 +1,5 @@
 """
-Test Suite for Phase 10: Redis Query Caching & Latency Optimization.
+Test Suite for Redis Query Caching & Latency Optimization.
 
 Tests:
 1. Cold vs. Hot Cache Query Latency & Pipeline Bypass (skips retrieval + LLM on hit)
@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import uuid
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -19,20 +20,20 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.abspath("backend"))
 
 import main
-import retriever
 from auth import generate_api_key
-from cache import get_redis_client, invalidate_tenant_cache, set_cached_response
+from cache import invalidate_tenant_cache
 from database import SessionLocal
 from main import app
 from models import ApiKey, Tenant
 
 # Mock generator for deterministic answers
-main.generate_answer = lambda q, ctx: f"Synthesized answer for '{q}' from {len(ctx)} sources."
+main.generate_answer = lambda q, ctx: (f"Synthesized answer for '{q}' from {len(ctx)} sources.", False)
 
 
 def make_test_pdf(text: str = "Caching Specification Document") -> bytes:
     """Generate in-memory valid PDF containing text using PyMuPDF."""
     import fitz
+
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((50, 100), text, fontsize=12)
@@ -79,7 +80,7 @@ def test_cache_hit_latency_and_skip_expensive_pipeline(monkeypatch):
     - 2nd query: hot hit (cached=True, returns in <15ms, skips retrieval & generator entirely)
     """
     suffix = uuid.uuid4().hex[:6]
-    tenant_id, client = create_tenant_and_client(f"cache_perf_tenant_{suffix}")
+    _tenant_id, client = create_tenant_and_client(f"cache_perf_tenant_{suffix}")
 
     # Ingest document
     pdf_bytes = make_test_pdf("High performance caching reduces P99 latency by over 95 percent.")
@@ -134,8 +135,8 @@ def test_tenant_scoped_cache_isolation():
     Tenant B NEVER receives Tenant A's cached response.
     """
     suffix = uuid.uuid4().hex[:6]
-    tenant_a_id, client_a = create_tenant_and_client(f"tenant_iso_a_{suffix}")
-    tenant_b_id, client_b = create_tenant_and_client(f"tenant_iso_b_{suffix}")
+    _tenant_a_id, client_a = create_tenant_and_client(f"tenant_iso_a_{suffix}")
+    _tenant_b_id, client_b = create_tenant_and_client(f"tenant_iso_b_{suffix}")
 
     # Tenant A ingests private document (> 50 chars)
     pdf_a = make_test_pdf("Tenant Alpha Proprietary Financial Statement: Total Net Revenue is $500 Million USD.")
@@ -160,7 +161,9 @@ def test_tenant_scoped_cache_isolation():
     same_question = "What is the proprietary financial revenue or policy?"
 
     # Tenant A asks question -> Populates Tenant A cache
-    res_a = client_a.post("/query", json={"question": same_question, "collection_name": coll_a, "enable_web_fallback": False})
+    res_a = client_a.post(
+        "/query", json={"question": same_question, "collection_name": coll_a, "enable_web_fallback": False}
+    )
     assert res_a.status_code == 200
     data_a = res_a.json()
     assert data_a["cached"] is False
@@ -168,12 +171,16 @@ def test_tenant_scoped_cache_isolation():
     assert data_a["sources"][0]["source"] == "alpha_rev.pdf"
 
     # Tenant A asks again -> Cache hit for Tenant A
-    res_a_cached = client_a.post("/query", json={"question": same_question, "collection_name": coll_a, "enable_web_fallback": False})
+    res_a_cached = client_a.post(
+        "/query", json={"question": same_question, "collection_name": coll_a, "enable_web_fallback": False}
+    )
     assert res_a_cached.status_code == 200
     assert res_a_cached.json()["cached"] is True
 
     # Tenant B asks identical question on its own collection -> MUST NOT hit Tenant A's cache
-    res_b = client_b.post("/query", json={"question": same_question, "collection_name": coll_b, "enable_web_fallback": False})
+    res_b = client_b.post(
+        "/query", json={"question": same_question, "collection_name": coll_b, "enable_web_fallback": False}
+    )
     assert res_b.status_code == 200
     data_b = res_b.json()
     # Cache miss for Tenant B
@@ -196,7 +203,11 @@ def test_cache_ttl_and_expiry():
     )
     assert res_up.status_code == 200
 
-    query_payload = {"question": "What are cache invalidation protocols?", "collection_name": coll_name, "enable_web_fallback": False}
+    query_payload = {
+        "question": "What are cache invalidation protocols?",
+        "collection_name": coll_name,
+        "enable_web_fallback": False,
+    }
 
     # First query -> cold miss, cached
     res1 = client.post("/query", json=query_payload)
@@ -217,10 +228,10 @@ def test_cache_ttl_and_expiry():
 def test_cache_invalidation_on_upload():
     """Verify that uploading a new document invalidates previous query cache entries for that tenant."""
     suffix = uuid.uuid4().hex[:6]
-    tenant_id, client = create_tenant_and_client(f"invalidation_tenant_{suffix}")
+    _tenant_id, client = create_tenant_and_client(f"invalidation_tenant_{suffix}")
 
     coll_name = f"inv_coll_{suffix}"
-    pdf_v1 = make_test_pdf("Version 1 Specification: The primary product serial identifier is V1-AAA-9988.")
+    pdf_v1 = make_test_pdf("Product Specification One: The primary product serial identifier is V1-AAA-9988.")
     res_up1 = client.post(
         "/upload?sync=true",
         files={"file": ("v1.pdf", pdf_v1, "application/pdf")},
@@ -228,7 +239,11 @@ def test_cache_invalidation_on_upload():
     )
     assert res_up1.status_code == 200
 
-    query_payload = {"question": "What is the primary product serial identifier?", "collection_name": coll_name, "enable_web_fallback": False}
+    query_payload = {
+        "question": "What is the primary product serial identifier?",
+        "collection_name": coll_name,
+        "enable_web_fallback": False,
+    }
 
     # Query 1 -> Miss
     res1 = client.post("/query", json=query_payload)
@@ -239,7 +254,7 @@ def test_cache_invalidation_on_upload():
     assert res2.json()["cached"] is True
 
     # Upload Version 2 doc -> Should trigger invalidate_tenant_cache
-    pdf_v2 = make_test_pdf("Version 2 Specification: The primary product serial identifier is V2-BBB-7766.")
+    pdf_v2 = make_test_pdf("Product Specification Two: The primary product serial identifier is V2-BBB-7766.")
     res_up2 = client.post(
         "/upload?sync=true",
         files={"file": ("v2.pdf", pdf_v2, "application/pdf")},
@@ -271,7 +286,7 @@ def test_cache_key_isolation_by_web_fallback_and_provider():
 
     # 2. Integration check via test client
     suffix = uuid.uuid4().hex[:6]
-    tenant_id, client = create_tenant_and_client(f"cache_provider_tenant_{suffix}")
+    _tenant_id, client = create_tenant_and_client(f"cache_provider_tenant_{suffix}")
     coll_name = f"cache_param_coll_{suffix}"
     pdf_bytes = make_test_pdf("Neural network optimization documentation.")
     client.post(
@@ -318,7 +333,9 @@ def test_cache_key_respects_configured_default_provider(monkeypatch):
     assert key_ddg != key_tav, "Cache key must vary when server-configured default WEB_SEARCH_PROVIDER changes"
 
     # Also verify that web_provider=None produces identical key as explicit configured provider
-    key_explicit_tav = build_cache_key("t1", "market summary", ["finance"], enable_web_fallback=True, web_provider="tavily")
+    key_explicit_tav = build_cache_key(
+        "t1", "market summary", ["finance"], enable_web_fallback=True, web_provider="tavily"
+    )
     assert key_tav == key_explicit_tav, "Omitted web_provider must match explicit effective provider"
 
 
@@ -345,5 +362,3 @@ def test_cache_key_preserves_technical_punctuation():
     k_csharp = build_cache_key("tenant_1", "What is C#?", ["code"])
     k_c_only = build_cache_key("tenant_1", "What is C?", ["code"])
     assert k_csharp != k_c_only, "C# and C must have distinct cache keys"
-
-

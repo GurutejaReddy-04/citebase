@@ -16,17 +16,18 @@ import os
 import sys
 import time
 import uuid
+from typing import Any
 
 # Add backend to path
 sys.path.insert(0, os.path.abspath("backend"))
 
-from fastapi.testclient import TestClient
 import main
-from main import app
-from database import SessionLocal, init_db
-from models import ApiKey, Tenant
 from auth import generate_api_key
 from cache import get_redis_client
+from database import SessionLocal, init_db
+from fastapi.testclient import TestClient
+from main import app
+from models import ApiKey, Tenant
 
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger("cache_benchmark")
@@ -35,6 +36,7 @@ logger = logging.getLogger("cache_benchmark")
 def make_benchmark_pdf(text: str = "Benchmark Sample Text for Latency Derivation") -> bytes:
     """Generate in-memory valid PDF containing text using PyMuPDF."""
     import fitz
+
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((50, 100), text, fontsize=12)
@@ -79,9 +81,15 @@ def run_benchmark(iterations: int = 5, use_live_llm: bool = False):
     # Use simulated LLM generation latency by default for deterministic offline benchmarking
     if not use_live_llm:
         import generator
-        mock_gen = lambda q, ctx: (
-            time.sleep(0.15) or f"Synthesized benchmark answer for '{q}' from {len(ctx)} sources [1]."
-        )
+
+        def mock_gen(q: str, ctx: list[dict[str, Any]]) -> tuple[str, bool]:
+            """Simulate LLM generation latency for deterministic offline benchmarking."""
+            time.sleep(0.15)
+            return (
+                f"Synthesized benchmark answer for '{q}' from {len(ctx)} sources [1].",
+                False,
+            )
+
         main.generate_answer = mock_gen
         generator.generate_answer = mock_gen
 
@@ -133,7 +141,7 @@ def run_benchmark(iterations: int = 5, use_live_llm: bool = False):
         assert res.status_code == 200, f"Query failed: {res.text}"
         data = res.json()
         cold_latencies.append(lat_ms)
-        print(f"  [Cold {i+1}/{iterations}] Latency: {lat_ms:.2f} ms (cached: {data.get('cached')})")
+        print(f"  [Cold {i + 1}/{iterations}] Latency: {lat_ms:.2f} ms (cached: {data.get('cached')})")
 
     # Prime cache for hot measurements
     res_prime = client.post("/query", json=query_payload)
@@ -147,7 +155,7 @@ def run_benchmark(iterations: int = 5, use_live_llm: bool = False):
         assert res.status_code == 200
         data = res.json()
         hot_latencies.append(lat_ms)
-        print(f"  [Hot {i+1}/{iterations}] Latency: {lat_ms:.2f} ms (cached: {data.get('cached')})")
+        print(f"  [Hot {i + 1}/{iterations}] Latency: {lat_ms:.2f} ms (cached: {data.get('cached')})")
 
     # Calculate statistics
     cold_sorted = sorted(cold_latencies)
@@ -180,6 +188,10 @@ def run_benchmark(iterations: int = 5, use_live_llm: bool = False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CiteBase Cache Benchmark")
     parser.add_argument("--iterations", type=int, default=5, help="Number of samples per state")
-    parser.add_argument("--use-live-llm", action="store_true", help="Execute against live Gemini API instead of deterministic offline simulation")
+    parser.add_argument(
+        "--use-live-llm",
+        action="store_true",
+        help="Execute against live Gemini API instead of deterministic offline simulation",
+    )
     args = parser.parse_args()
     run_benchmark(iterations=args.iterations, use_live_llm=args.use_live_llm)

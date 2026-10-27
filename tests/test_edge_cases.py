@@ -20,7 +20,15 @@ from bm25 import (
     load_bm25_index,
     _get_index_file_path,
 )
-from cache import get_redis_client, invalidate_tenant_cache
+from cache import (
+    build_cache_key,
+    get_cache_version_key,
+    get_cached_response,
+    get_redis_client,
+    invalidate_tenant_cache,
+    read_tenant_cache_version_strict,
+    set_cached_response,
+)
 from rate_limiter import check_rate_limit, _memory_counters, _memory_lock
 
 
@@ -125,29 +133,43 @@ def test_rate_limiter_fallback(monkeypatch):
     assert "Rate limit of 2 requests per minute exceeded" in exc_info.value.detail
 
 
-def test_cache_invalidation_scan():
-    """EDGE-006: Verify invalidate_tenant_cache uses SCAN and purges matching tenant keys."""
+def test_cache_invalidation_scan(monkeypatch):
+    """Verify invalidate_tenant_cache uses O(1) versioned invalidation without SCAN."""
     r = get_redis_client()
+    assert r is not None
+    monkeypatch.setattr(
+        r,
+        "scan",
+        lambda *args, **kwargs: pytest.fail("r.scan must never be called during cache invalidation"),
+    )
+
     target_tenant = "tenant_scan_test"
     other_tenant = "tenant_scan_other"
+    prev_ver = read_tenant_cache_version_strict(target_tenant)
+    assert prev_ver == 0
 
-    key1 = f"rag_cache:{target_tenant}:abc123"
-    key2 = f"rag_cache:{target_tenant}:def456"
-    other_key = f"rag_cache:{other_tenant}:xyz789"
+    assert set_cached_response(target_tenant, "q1", ["coll"], {"answer": "1"}) is True
+    assert set_cached_response(target_tenant, "q2", ["coll"], {"answer": "2"}) is True
+    assert set_cached_response(other_tenant, "q_other", ["coll"], {"answer": "keep"}) is True
 
-    r.set(key1, json.dumps({"answer": "1"}))
-    r.set(key2, json.dumps({"answer": "2"}))
-    r.set(other_key, json.dumps({"answer": "keep"}))
+    new_ver = invalidate_tenant_cache(target_tenant)
+    assert new_ver == prev_ver + 1
 
-    deleted = invalidate_tenant_cache(target_tenant)
-    assert deleted == 2
-
-    assert r.get(key1) is None
-    assert r.get(key2) is None
-    assert r.get(other_key) is not None
+    assert get_cached_response(target_tenant, "q1", ["coll"]) is None
+    assert get_cached_response(target_tenant, "q2", ["coll"]) is None
+    other_cached = get_cached_response(other_tenant, "q_other", ["coll"])
+    assert other_cached is not None
+    assert other_cached["answer"] == "keep"
 
     # Cleanup
-    r.delete(other_key)
+    other_ver = read_tenant_cache_version_strict(other_tenant)
+    assert other_ver == 0
+    r.delete(
+        get_cache_version_key(target_tenant),
+        build_cache_key(target_tenant, "q1", ["coll"], cache_version=prev_ver),
+        build_cache_key(target_tenant, "q2", ["coll"], cache_version=prev_ver),
+        build_cache_key(other_tenant, "q_other", ["coll"], cache_version=other_ver),
+    )
 
 
 def test_bm25_atomic_write_and_schema():

@@ -58,6 +58,7 @@ from cache import (
     get_cached_response,
     get_redis_client,
     invalidate_tenant_cache,
+    read_tenant_cache_version_strict,
     set_cached_response,
 )
 from config import (
@@ -638,16 +639,22 @@ def query_document(
         rerank_flag = request.enable_rerank if request.enable_rerank is not None else ENABLE_RERANKER
         web_fallback_flag = request.enable_web_fallback if request.enable_web_fallback is not None else ENABLE_WEB_SEARCH
         effective_web_provider = (request.web_provider or WEB_SEARCH_PROVIDER).strip().lower()
+        cache_ver = read_tenant_cache_version_strict(tenant.tenant_id)
 
-        # 0. Check Redis Query Cache
-        cached_result = get_cached_response(
-            tenant_id=tenant.tenant_id,
-            question=request.question,
-            collection_names=target_collections,
-            filters=request.filters,
-            enable_rerank=rerank_flag,
-            enable_web_fallback=web_fallback_flag,
-            web_provider=effective_web_provider,
+        # 0. Check Redis Query Cache (fail closed when cache version is unavailable)
+        cached_result = (
+            get_cached_response(
+                tenant_id=tenant.tenant_id,
+                question=request.question,
+                collection_names=target_collections,
+                filters=request.filters,
+                enable_rerank=rerank_flag,
+                enable_web_fallback=web_fallback_flag,
+                web_provider=effective_web_provider,
+                cache_version=cache_ver,
+            )
+            if cache_ver is not None
+            else None
         )
         if cached_result:
             latency_ms = (time.perf_counter() - t_start) * 1000.0
@@ -813,23 +820,25 @@ def query_document(
                 )
             )
 
-        # 6. Store in Redis Cache
-        cache_payload = {
-            "answer": answer,
-            "retrieval_mode": retrieval_mode,
-            "fallback_triggered": fallback_triggered,
-            "sources": [s.model_dump() for s in formatted_sources],
-        }
-        set_cached_response(
-            tenant_id=tenant.tenant_id,
-            question=request.question,
-            collection_names=target_collections,
-            response_data=cache_payload,
-            filters=request.filters,
-            enable_rerank=rerank_flag,
-            enable_web_fallback=web_fallback_flag,
-            web_provider=effective_web_provider,
-        )
+        # 6. Store in Redis Cache (skip when cache version unavailable)
+        if cache_ver is not None:
+            cache_payload = {
+                "answer": answer,
+                "retrieval_mode": retrieval_mode,
+                "fallback_triggered": fallback_triggered,
+                "sources": [s.model_dump() for s in formatted_sources],
+            }
+            set_cached_response(
+                tenant_id=tenant.tenant_id,
+                question=request.question,
+                collection_names=target_collections,
+                response_data=cache_payload,
+                filters=request.filters,
+                enable_rerank=rerank_flag,
+                enable_web_fallback=web_fallback_flag,
+                web_provider=effective_web_provider,
+                cache_version=cache_ver,
+            )
 
         return QueryResponse(
             answer=answer,
