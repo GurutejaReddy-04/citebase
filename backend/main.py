@@ -20,7 +20,6 @@ Routes:
   GET    /admin/api-keys            List active API keys for tenant
 """
 
-import hashlib
 import logging
 import os
 import re
@@ -64,7 +63,6 @@ from cache import (
 from config import (
     ALLOWED_ORIGINS,
     AUTH_ENABLED,
-    CHROMA_PATH,
     ENABLE_RERANKER,
     ENABLE_WEB_SEARCH,
     ENV,
@@ -86,13 +84,14 @@ from reranker import rerank_documents
 from retriever import retrieve_context
 from tasks import run_background_ingest
 from web_search import search_web
-from bm25 import delete_bm25_index, get_bm25_file_tenant_id
+from bm25 import delete_bm25_index
 from ownership import (
     ResourceOwnership,
+    discover_tenant_collections,
     get_tenant_candidate_physical_names,
-    is_physical_name_claimed_by_other_tenant,
-    resolve_chroma_collection_ownership,
     resolve_bm25_file_ownership,
+    resolve_chroma_collection_ownership,
+    resolve_display_collection_name,
     resolve_owned_collection,
 )
 
@@ -782,24 +781,18 @@ def query_document(
         db.commit()
 
         # Clean collection names on response (strip tenant_id prefix)
-        full_prefix = f"t_{tenant.normalized_tid}_"
-        legacy_prefix = f"t_{tenant.tenant_id[:12]}_"
-        scoped_to_target = {}
+        scoped_to_target: dict[str, str] = {}
         for coll_target in target_collections:
             for cand in get_tenant_candidate_physical_names(tenant, coll_target):
                 scoped_to_target[cand] = coll_target
 
         formatted_sources = []
         for ctx_item in final_context:
-            raw_c_name = ctx_item.get("collection_name")
-            display_coll = raw_c_name
-            if raw_c_name:
-                if raw_c_name in scoped_to_target:
-                    display_coll = scoped_to_target[raw_c_name]
-                elif raw_c_name.startswith(full_prefix):
-                    display_coll = raw_c_name[len(full_prefix):]
-                elif tenant.is_legacy_tenant and raw_c_name.startswith(legacy_prefix):
-                    display_coll = raw_c_name[len(legacy_prefix):]
+            display_coll = resolve_display_collection_name(
+                tenant,
+                ctx_item.get("collection_name"),
+                scoped_to_target,
+            )
             formatted_sources.append(
                 SourceReference(
                     page=ctx_item.get("page", 1),
@@ -856,81 +849,26 @@ def query_document(
 @app.get("/collections", summary="List collections owned by the authenticated tenant")
 def list_collections(
     tenant: TenantContext = Depends(check_rate_limit),
-    db:     Session       = Depends(get_db),
 ) -> dict[str, Any]:
     """Return list of collections belonging strictly to the current tenant."""
     try:
         client = get_chroma_client()
         existing_colls = {c.name: c for c in client.list_collections()}
 
-        # Relational records store original logical client names (including names 29-45 chars)
-        db_docs = (
-            db.query(DocumentRecord.collection_name)
-            .filter(DocumentRecord.tenant_id == tenant.tenant_id)
-            .distinct()
-            .all()
-        )
-        known_logical_names = {r[0] for r in db_docs if r[0]}
-
-        tenant_colls: set[str] = set()
-
-        # 1. Evaluate known logical names via unified ownership resolver
-        for l_name in known_logical_names:
-            phys, ownership = resolve_owned_collection(
-                logical_name=l_name,
-                tenant=tenant,
-                db=db,
-                chroma_client=client,
-                existing_colls=existing_colls,
-            )
-            if ownership == ResourceOwnership.OWNED:
-                tenant_colls.add(l_name)
-
-        # 2. Inspect physical collections in ChromaDB with explicit caller metadata
-        full_prefix = f"t_{tenant.normalized_tid}_"
-        legacy_prefix = f"t_{tenant.tenant_id[:12]}_"
-        pre_mig_prefix = None
-        if len(tenant.tenant_id) > 32:
-            old_tid = (
-                tenant.tenant_id
-                if len(tenant.tenant_id) <= 36
-                else f"{tenant.tenant_id[:24]}{hashlib.sha256(tenant.tenant_id.encode('utf-8')).hexdigest()[:8]}"
-            )
-            pre_mig_prefix = f"t_{old_tid}_"
-
-        for c_name, coll in existing_colls.items():
-            coll_meta = coll.metadata or {}
-            is_caller = coll_meta.get("tenant_id") == tenant.tenant_id
-            if not is_caller and tenant.tenant_id in ("default_tenant_id", "default_tena") and coll_meta.get("tenant_id") is None:
-                is_caller = not is_physical_name_claimed_by_other_tenant(c_name, tenant, db)
-
-            if is_caller:
-                if c_name.startswith(full_prefix):
-                    tail = c_name[len(full_prefix):]
-                    if "." not in tail and tail not in tenant_colls:
-                        tenant_colls.add(tail)
-                elif tenant.is_legacy_tenant and c_name.startswith(legacy_prefix):
-                    tail = c_name[len(legacy_prefix):]
-                    if tail not in tenant_colls:
-                        tenant_colls.add(tail)
-                elif pre_mig_prefix and c_name.startswith(pre_mig_prefix):
-                    tail = c_name[len(pre_mig_prefix):]
-                    if "." not in tail and tail not in tenant_colls:
-                        tenant_colls.add(tail)
-                elif tenant.tenant_id in ("default_tenant_id", "default_tena") and not c_name.startswith("t_"):
-                    tenant_colls.add(c_name)
-
-        return {"collections": sorted(list(tenant_colls)), "tenant": tenant.tenant_name}
+        with SessionLocal() as db:
+            collections = discover_tenant_collections(tenant, db, client, existing_colls)
+        return {"collections": collections, "tenant": tenant.tenant_name}
     except Exception as e:
-        logger.exception("Failed to list collections for tenant '%s': %s", tenant.tenant_name, e)
-        raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
+        logger.exception("Failed to list collections for tenant '%s'", tenant.tenant_name)
+        raise HTTPException(
+            status_code=500, detail="An internal error occurred. Please try again or contact support."
+        ) from e
 
 
 @app.delete("/collections/{collection_name}", summary="Delete a tenant-owned collection")
 def delete_collection(
     collection_name: str,
-    tenant:          TenantContext = Depends(check_rate_limit),
-    db:              Session       = Depends(get_db),
+    tenant: TenantContext = Depends(check_rate_limit),
 ) -> dict[str, str]:
     """Delete the collection belonging to the authenticated tenant."""
     _validate_collection_name(collection_name)
@@ -938,17 +876,26 @@ def delete_collection(
         client = get_chroma_client()
         existing_colls = {c.name: c for c in client.list_collections()}
 
-        phys, ownership = resolve_owned_collection(
-            logical_name=collection_name,
-            tenant=tenant,
-            db=db,
-            chroma_client=client,
-            existing_colls=existing_colls,
-        )
+        with SessionLocal() as db:
+            phys, ownership = resolve_owned_collection(
+                logical_name=collection_name,
+                tenant=tenant,
+                db=db,
+                chroma_client=client,
+                existing_colls=existing_colls,
+            )
 
-        # Fail closed: UNKNOWN or FOREIGN means DENY!
-        if ownership != ResourceOwnership.OWNED or not phys:
-            raise CollectionNotFoundError(collection_name)
+            # Fail closed: UNKNOWN or FOREIGN means DENY!
+            if ownership != ResourceOwnership.OWNED or not phys:
+                raise CollectionNotFoundError(collection_name)
+
+            # Pre-resolve owned BM25 candidates before releasing DB session
+            candidates = get_tenant_candidate_physical_names(tenant, collection_name)
+            bm25_targets: list[str] = [
+                c
+                for c in candidates
+                if c == phys or resolve_bm25_file_ownership(c, tenant, db, {collection_name}) == ResourceOwnership.OWNED
+            ]
 
         # 1. Delete Chroma collection if physically present
         if phys in existing_colls:
@@ -959,97 +906,99 @@ def delete_collection(
                 if "does not exist" in err_text:
                     logger.info("ChromaDB collection '%s' already removed: %s", phys, ve)
                 else:
-                    logger.exception("ChromaDB delete_collection raised unexpected ValueError for '%s': %s", phys, ve)
+                    logger.exception("ChromaDB delete_collection raised unexpected ValueError for '%s'", phys)
                     raise HTTPException(
                         status_code=500,
                         detail=f"Failed to delete underlying vector collection '{collection_name}': {ve}. Relational records were preserved.",
                     ) from ve
             except Exception as e:
-                logger.exception("Failed to delete physical vector collection '%s': %s", phys, e)
+                logger.exception("Failed to delete physical vector collection '%s'", phys)
                 raise HTTPException(
                     status_code=500,
                     detail=f"Failed to delete underlying vector collection '{collection_name}'. Relational records were preserved.",
                 ) from e
 
         # 2. Delete BM25 sparse index on disk (candidates scoped to caller)
-        candidates = get_tenant_candidate_physical_names(tenant, collection_name)
         try:
-            for c in candidates:
+            for c in bm25_targets:
                 delete_bm25_index(c)
         except Exception as e:
-            logger.exception("Failed to delete BM25 index file for collection '%s': %s", collection_name, e)
+            logger.exception("Failed to delete BM25 index file for collection '%s'", collection_name)
             raise HTTPException(
                 status_code=500,
                 detail=f"Incomplete collection deletion: failed to remove persistent BM25 index for '{collection_name}'. Relational records were preserved.",
             ) from e
 
         # 3. Clean records in Postgres/SQLite only after physical deletion succeeds
-        db.query(DocumentRecord).filter(
-            DocumentRecord.tenant_id == tenant.tenant_id,
-            DocumentRecord.collection_name == collection_name,
-        ).delete()
-        db.commit()
+        with SessionLocal() as db:
+            db.query(DocumentRecord).filter(
+                DocumentRecord.tenant_id == tenant.tenant_id,
+                DocumentRecord.collection_name == collection_name,
+            ).delete()
+            db.commit()
 
         invalidate_tenant_cache(tenant.tenant_id)
 
-        logger.info("Deleted collection '%s' (internal: '%s') for tenant '%s'", collection_name, phys, tenant.tenant_name)
+        logger.info(
+            "Deleted collection '%s' (internal: '%s') for tenant '%s'", collection_name, phys, tenant.tenant_name
+        )
         return {"message": f"Collection '{collection_name}' deleted."}
     except CollectionNotFoundError:
         raise
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception("Failed to delete collection '%s': %s", collection_name, e)
-        raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
+        logger.exception("Failed to delete collection '%s'", collection_name)
+        raise HTTPException(
+            status_code=500, detail="An internal error occurred. Please try again or contact support."
+        ) from e
 
 
 @app.post("/reset", summary="Wipe all collections belonging to authenticated tenant")
 def reset_tenant_collections(
     tenant: TenantContext = Depends(check_rate_limit),
-    db:     Session       = Depends(get_db),
 ) -> dict[str, str]:
     """Wipe all collections belonging strictly to the calling tenant."""
     try:
         client = get_chroma_client()
         existing_colls = {c.name: c for c in client.list_collections()}
 
-        # 1. Identify all logical collections owned by this tenant from DB records
-        db_logical_records = (
-            db.query(DocumentRecord.collection_name)
-            .filter(DocumentRecord.tenant_id == tenant.tenant_id)
-            .distinct()
-            .all()
-        )
-        tenant_logical_names = {r[0] for r in db_logical_records if r[0]}
-
-        # Map physical collection names to corresponding tenant logical names
         phys_to_logicals: dict[str, set[str]] = {}
-        for l_name in tenant_logical_names:
-            for cand in get_tenant_candidate_physical_names(tenant, l_name):
-                phys_to_logicals.setdefault(cand, set()).add(l_name)
-
-        # 2. Identify physical collections in ChromaDB belonging to this tenant
-        # Fail closed: ONLY include collections that evaluate to ResourceOwnership.OWNED
         target_chroma_colls: list[str] = []
-        for c_name, coll in existing_colls.items():
-            candidate_logicals = phys_to_logicals.get(c_name, set())
-            ownership = resolve_chroma_collection_ownership(
-                phys_coll_name=c_name,
-                tenant=tenant,
-                db=db,
-                existing_coll=coll,
-                candidate_logicals=candidate_logicals,
-            )
-            if ownership == ResourceOwnership.OWNED:
-                target_chroma_colls.append(c_name)
-
-        # 3. Identify BM25 index files on disk belonging to this tenant
-        # Fail closed: ONLY include candidate names where BM25 index evaluates to ResourceOwnership.OWNED
         target_bm25_colls: set[str] = set()
-        for cand_name, l_names in phys_to_logicals.items():
-            json_p = os.path.join(CHROMA_PATH, f"{cand_name}_bm25.json")
-            pkl_p = os.path.join(CHROMA_PATH, f"{cand_name}_bm25.pkl")
-            if os.path.exists(json_p) or os.path.exists(pkl_p):
+
+        with SessionLocal() as db:
+            # 1. Identify all logical collections owned by this tenant from DB records
+            db_logical_records = (
+                db.query(DocumentRecord.collection_name)
+                .filter(DocumentRecord.tenant_id == tenant.tenant_id)
+                .distinct()
+                .all()
+            )
+            tenant_logical_names = {r[0] for r in db_logical_records if r[0]}
+
+            # Map physical collection names to corresponding tenant logical names
+            for l_name in tenant_logical_names:
+                for cand in get_tenant_candidate_physical_names(tenant, l_name):
+                    phys_to_logicals.setdefault(cand, set()).add(l_name)
+
+            # 2. Identify physical collections in ChromaDB belonging to this tenant
+            # Fail closed: ONLY include collections that evaluate to ResourceOwnership.OWNED
+            for c_name, coll in existing_colls.items():
+                candidate_logicals = phys_to_logicals.get(c_name, set())
+                ownership = resolve_chroma_collection_ownership(
+                    phys_coll_name=c_name,
+                    tenant=tenant,
+                    db=db,
+                    existing_coll=coll,
+                    candidate_logicals=candidate_logicals,
+                )
+                if ownership == ResourceOwnership.OWNED:
+                    target_chroma_colls.append(c_name)
+
+            # 3. Identify BM25 index files on disk belonging to this tenant
+            # Fail closed: ONLY include candidate names where BM25 index evaluates to ResourceOwnership.OWNED
+            for cand_name, l_names in phys_to_logicals.items():
                 bm25_ownership = resolve_bm25_file_ownership(
                     phys_coll_name=cand_name,
                     tenant=tenant,
@@ -1074,35 +1023,36 @@ def reset_tenant_collections(
                 if "does not exist" in str(ve).lower():
                     pass
                 else:
-                    logger.exception("ChromaDB delete_collection error for '%s': %s", p_name, ve)
+                    logger.exception("ChromaDB delete_collection error for '%s'", p_name)
                     failed_physical.append(p_name)
-                    for l in phys_to_logicals.get(p_name, []):
-                        failed_logicals.add(l)
-            except Exception as e:
-                logger.exception("Failed to delete ChromaDB collection '%s': %s", p_name, e)
+                    for logical_name in phys_to_logicals.get(p_name, []):
+                        failed_logicals.add(logical_name)
+            except Exception:
+                logger.exception("Failed to delete ChromaDB collection '%s'", p_name)
                 failed_physical.append(p_name)
-                for l in phys_to_logicals.get(p_name, []):
-                    failed_logicals.add(l)
+                for logical_name in phys_to_logicals.get(p_name, []):
+                    failed_logicals.add(logical_name)
 
         # 5. Delete verified BM25 index files
         for b_name in target_bm25_colls:
             try:
                 delete_bm25_index(b_name)
-            except Exception as e:
-                logger.exception("Failed to delete BM25 index for collection '%s': %s", b_name, e)
+            except Exception:
+                logger.exception("Failed to delete BM25 index for collection '%s'", b_name)
                 failed_physical.append(f"{b_name}_bm25")
-                for l in phys_to_logicals.get(b_name, []):
-                    failed_logicals.add(l)
+                for logical_name in phys_to_logicals.get(b_name, []):
+                    failed_logicals.add(logical_name)
 
         # 6. Handle failures and relational DocumentRecord cleanup
         if failed_logicals or failed_physical:
             if failed_logicals:
-                # Atomically preserve records for failed collections while cleaning succeeded collections
-                db.query(DocumentRecord).filter(
-                    DocumentRecord.tenant_id == tenant.tenant_id,
-                    DocumentRecord.collection_name.not_in(list(failed_logicals)),
-                ).delete(synchronize_session=False)
-                db.commit()
+                with SessionLocal() as db:
+                    # Atomically preserve records for failed collections while cleaning succeeded collections
+                    db.query(DocumentRecord).filter(
+                        DocumentRecord.tenant_id == tenant.tenant_id,
+                        DocumentRecord.collection_name.not_in(list(failed_logicals)),
+                    ).delete(synchronize_session=False)
+                    db.commit()
             invalidate_tenant_cache(tenant.tenant_id)
             raise HTTPException(
                 status_code=500,
@@ -1110,8 +1060,11 @@ def reset_tenant_collections(
             )
 
         # Succeeded completely: delete all relational records for tenant
-        db.query(DocumentRecord).filter(DocumentRecord.tenant_id == tenant.tenant_id).delete(synchronize_session=False)
-        db.commit()
+        with SessionLocal() as db:
+            db.query(DocumentRecord).filter(DocumentRecord.tenant_id == tenant.tenant_id).delete(
+                synchronize_session=False
+            )
+            db.commit()
 
         invalidate_tenant_cache(tenant.tenant_id)
 
@@ -1121,8 +1074,10 @@ def reset_tenant_collections(
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception("Reset failed for tenant '%s': %s", tenant.tenant_name, e)
-        raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
+        logger.exception("Reset failed for tenant '%s'", tenant.tenant_name)
+        raise HTTPException(
+            status_code=500, detail="An internal error occurred. Please try again or contact support."
+        ) from e
 
 
 def require_admin(tenant: TenantContext = Depends(check_rate_limit)) -> TenantContext:

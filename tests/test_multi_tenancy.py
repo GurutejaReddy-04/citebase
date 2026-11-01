@@ -10,12 +10,13 @@ Tests:
 6. Relational query audit logging in Postgres/SQLite
 """
 
-import hashlib
-import io
+import contextlib
 import os
 import sys
-import time
+import uuid
+
 import pytest
+import redis
 from fastapi.testclient import TestClient
 
 # Put backend on sys.path
@@ -99,15 +100,13 @@ def test_missing_and_invalid_api_key_401():
 def make_test_pdf(text: str = "Alpha Corp Confidential Q3 Financial Earnings Report") -> bytes:
     """Generate in-memory valid PDF containing text using PyMuPDF."""
     import fitz
+
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((50, 100), text, fontsize=12)
     data = doc.tobytes()
     doc.close()
     return data
-
-
-import uuid
 
 
 def test_tenant_collection_isolation(db_session):
@@ -119,8 +118,8 @@ def test_tenant_collection_isolation(db_session):
     - Tenant B calls /query on collection and receives 0 results.
     """
     unique_suffix = uuid.uuid4().hex[:6]
-    tenant_a, key_a = create_test_tenant_and_key(db_session, f"t_alpha_{unique_suffix}")
-    tenant_b, key_b = create_test_tenant_and_key(db_session, f"t_beta_{unique_suffix}")
+    _tenant_a, key_a = create_test_tenant_and_key(db_session, f"t_alpha_{unique_suffix}")
+    _tenant_b, key_b = create_test_tenant_and_key(db_session, f"t_beta_{unique_suffix}")
 
     client_a = TestClient(app)
     client_a.headers.update({"X-API-Key": key_a})
@@ -172,7 +171,7 @@ def test_tenant_scoping_cannot_be_bypassed_via_crafted_names(db_session):
     """
     unique_suffix = uuid.uuid4().hex[:6]
     tenant_a, key_a = create_test_tenant_and_key(db_session, f"t_victim_{unique_suffix}")
-    tenant_b, key_b = create_test_tenant_and_key(db_session, f"t_attacker_{unique_suffix}")
+    _tenant_b, key_b = create_test_tenant_and_key(db_session, f"t_attacker_{unique_suffix}")
 
     client_a = TestClient(app)
     client_a.headers.update({"X-API-Key": key_a})
@@ -212,7 +211,7 @@ def test_rate_limiting_429(db_session):
     Configure a key with limit=3 RPM. Send 4 requests in rapid succession;
     the 4th request must return HTTP 429 Too Many Requests with 'Retry-After' header.
     """
-    tenant, rate_limited_key = create_test_tenant_and_key(
+    _tenant, rate_limited_key = create_test_tenant_and_key(
         db_session,
         "tenant_rate_limited_corp",
         rpm=3,
@@ -224,7 +223,7 @@ def test_rate_limiting_429(db_session):
     # Requests 1, 2, 3 should succeed
     for i in range(3):
         res = client.get("/collections")
-        assert res.status_code == 200, f"Request {i+1} failed unexpectedly"
+        assert res.status_code == 200, f"Request {i + 1} failed unexpectedly"
 
     # Request 4 should be blocked with 429
     res_blocked = client.get("/collections")
@@ -252,11 +251,7 @@ def test_query_audit_logging(db_session):
     assert res.status_code == 200
 
     # Query DB audit table
-    log_entry = (
-        db_session.query(QueryLog)
-        .filter(QueryLog.tenant_id == tenant.id, QueryLog.question == q_text)
-        .first()
-    )
+    log_entry = db_session.query(QueryLog).filter(QueryLog.tenant_id == tenant.id, QueryLog.question == q_text).first()
     assert log_entry is not None
     assert log_entry.retrieval_mode == "local_document"
     assert log_entry.latency_ms >= 0.0
@@ -269,7 +264,7 @@ def test_collection_name_collision_rejected_at_boundary(db_session):
     - Names exceeding 45 characters are rejected with 400.
     - Distinct valid names map injectively to internal scoped collection names.
     """
-    tenant, key = create_test_tenant_and_key(db_session, "tenant_namespace_guard")
+    _tenant, key = create_test_tenant_and_key(db_session, "tenant_namespace_guard")
     client = TestClient(app)
     client.headers.update({"X-API-Key": key})
 
@@ -292,6 +287,7 @@ def test_collection_name_collision_rejected_at_boundary(db_session):
 
     # 3. Injective mapping check on TenantContext for modern 32-char tenant with long names
     from auth import TenantContext
+
     ctx = TenantContext(
         tenant_id="123456789abc11111111111111111111",
         tenant_name="Alpha",
@@ -308,11 +304,11 @@ def test_collection_name_collision_rejected_at_boundary(db_session):
     assert len(scoped_b) <= 63
     assert "." in scoped_a
 
-    # Finding 1 Regression: Critic's exact pair (Long name vs matching short hash-tail name)
-    long_name_critic = "quarterly_reports_finances_2026_abcdef"  # 38 chars
-    short_name_critic = "quarterly_reports__3de5f53a"  # 27 chars
-    scoped_long = ctx.get_scoped_collection_name(long_name_critic)
-    scoped_short = ctx.get_scoped_collection_name(short_name_critic)
+    # Verify a long collection name never aliases a short name matching its hash-tail format
+    long_name = "quarterly_reports_finances_2026_abcdef"  # 38 chars
+    colliding_short_name = "quarterly_reports__3de5f53a"  # 27 chars
+    scoped_long = ctx.get_scoped_collection_name(long_name)
+    scoped_short = ctx.get_scoped_collection_name(colliding_short_name)
     assert scoped_long != scoped_short, "Long name and short hash-tail name must NEVER collide"
     assert len(scoped_long) <= 63
     assert len(scoped_short) <= 63
@@ -327,6 +323,7 @@ def test_tenant_collection_scoping_avoids_prefix_collision():
     Prevents cross-tenant collection collision when UUIDs share prefixes.
     """
     from auth import TenantContext
+
     ctx_a = TenantContext(
         tenant_id="123456789abc11111111111111111111",
         tenant_name="Tenant Alpha",
@@ -383,9 +380,8 @@ def test_rate_limiter_handles_nonpositive_db_fallback(db_session, monkeypatch):
     # Set configured default rate limit to 3 RPM for observable testing
     monkeypatch.setattr(rate_limiter, "DEFAULT_RATE_LIMIT_RPM", 3)
 
-    import uuid
     suffix = uuid.uuid4().hex[:6]
-    tenant, neg_key = create_test_tenant_and_key(
+    _tenant, neg_key = create_test_tenant_and_key(
         db_session,
         f"tenant_exploit_negative_rpm_{suffix}",
         rpm=-10,  # Negative quota in DB
@@ -397,7 +393,7 @@ def test_rate_limiter_handles_nonpositive_db_fallback(db_session, monkeypatch):
     # First 3 requests should succeed under the fallback quota of 3 RPM
     for i in range(3):
         res = client.get("/collections")
-        assert res.status_code == 200, f"Request {i+1} failed unexpectedly: {res.text}"
+        assert res.status_code == 200, f"Request {i + 1} failed unexpectedly: {res.text}"
 
     # 4th request must be actively blocked with HTTP 429
     res_blocked = client.get("/collections")
@@ -413,12 +409,11 @@ def test_rate_limiter_partitions_by_api_key_id_not_just_prefix():
     (e.g. sk_live_test) are keyed by their unique api_key_id and maintain independent rate limit counters.
     Uses dynamically generated UUIDs and cleans both in-memory and Redis keys to prevent state bleed.
     """
-    import uuid
-    from fastapi import HTTPException
     import pytest
     from auth import TenantContext
+    from fastapi import HTTPException
+    from rate_limiter import _memory_counters, _memory_lock, check_rate_limit, get_rate_limit_redis_key
     from redis_client import get_redis_client
-    from rate_limiter import check_rate_limit, get_rate_limit_redis_key, _memory_counters, _memory_lock
 
     key_a_id = f"test_key_alpha_{uuid.uuid4().hex}"
     key_b_id = f"test_key_beta_{uuid.uuid4().hex}"
@@ -446,10 +441,8 @@ def test_rate_limiter_partitions_by_api_key_id_not_just_prefix():
     # Clean Redis counters if Redis is active using exact production key structure
     r = get_redis_client()
     if r:
-        try:
+        with contextlib.suppress(redis.RedisError, OSError):
             r.delete(get_rate_limit_redis_key(key_a_id), get_rate_limit_redis_key(key_b_id))
-        except Exception:
-            pass
 
     try:
         # Key A makes 2 requests (exhausts its quota of 2 RPM)
@@ -470,40 +463,32 @@ def test_rate_limiter_partitions_by_api_key_id_not_just_prefix():
             _memory_counters.pop(key_a.api_key_id, None)
             _memory_counters.pop(key_b.api_key_id, None)
         if r:
-            try:
+            with contextlib.suppress(redis.RedisError, OSError):
                 r.delete(get_rate_limit_redis_key(key_a_id), get_rate_limit_redis_key(key_b_id))
-            except Exception:
-                pass
 
 
 def test_cross_tenant_legacy_collection_query_and_delete_isolation(db_session):
     """
-    Finding 1 Regression Test:
     Verify that a modern 32-character tenant whose ID prefix matches an older 12-character
     legacy tenant's ID CANNOT resolve, query, or delete the legacy tenant's collections.
-    
+
     Setup:
     - Legacy Tenant A: id='123456789abc' (legacy 12-char ID)
     - Modern Tenant B: id='123456789abc22222222222222222222' (modern 32-char UUID sharing the first 12 chars)
     - Legacy Tenant A uploads doc to 'legacy_vault' (resolves to 't_123456789abc_legacy_vault')
-    
+
     Verifications:
     1. Tenant B calling /query on 'legacy_vault' returns 0 sources (cannot read legacy collection).
     2. Tenant B calling DELETE /collections/legacy_vault receives HTTP 404 (cannot delete legacy collection).
     3. Legacy Tenant A verifies 'legacy_vault' remains intact and can still query its document.
     4. Legacy Tenant A can delete 'legacy_vault' with HTTP 200.
     """
-    import uuid
     suffix = uuid.uuid4().hex[:6]
     legacy_id = f"leg_{suffix}"[:12]
     modern_id = f"{legacy_id}{'2' * 20}"
 
-    tenant_a, key_a = create_test_tenant_and_key(
-        db_session, f"legacy_tenant_{suffix}", custom_id=legacy_id
-    )
-    tenant_b, key_b = create_test_tenant_and_key(
-        db_session, f"modern_tenant_{suffix}", custom_id=modern_id
-    )
+    _tenant_a, key_a = create_test_tenant_and_key(db_session, f"legacy_tenant_{suffix}", custom_id=legacy_id)
+    _tenant_b, key_b = create_test_tenant_and_key(db_session, f"modern_tenant_{suffix}", custom_id=modern_id)
 
     client_a = TestClient(app)
     client_a.headers.update({"X-API-Key": key_a})
@@ -563,13 +548,11 @@ def test_cross_tenant_legacy_collection_query_and_delete_isolation(db_session):
 
 def test_long_collection_name_full_lifecycle(db_session):
     """
-    Finding 2 Regression Test:
     Verify that collection names up to 45 characters (e.g. 37 chars) operate smoothly across
     upload, list_collections, query_document, and delete_collection for modern 32-char tenants.
     """
-    import uuid
     suffix = uuid.uuid4().hex[:6]
-    tenant, key = create_test_tenant_and_key(db_session, f"long_coll_tenant_{suffix}")
+    _tenant, key = create_test_tenant_and_key(db_session, f"long_coll_tenant_{suffix}")
     client = TestClient(app)
     client.headers.update({"X-API-Key": key})
 
@@ -617,11 +600,11 @@ def test_long_collection_name_full_lifecycle(db_session):
 
 def test_seeded_tenant_long_collection_name_bounds():
     """
-    Finding 3 Regression Test:
     Verify that seeded tenants with long tenant IDs (e.g. 'default_tenant_id' - 17 chars)
     do not exceed ChromaDB's 63-character limit when using maximum length (43-45 chars) collection names.
     """
     from auth import TenantContext
+
     ctx = TenantContext(
         tenant_id="default_tenant_id",
         tenant_name="Default Org",
@@ -638,12 +621,10 @@ def test_seeded_tenant_long_collection_name_bounds():
 
 def test_collection_deletion_fails_visibly_when_chromadb_raises(db_session, monkeypatch):
     """
-    Finding 2 Regression Test:
     Verify that when ChromaDB deletion raises an unexpected failure (I/O, database crash),
     the endpoint does NOT return HTTP 200, logs the failure, and preserves the relational
     DocumentRecord rows in PostgreSQL/SQLite rather than silently deleting them.
     """
-    import uuid
     unique_suffix = uuid.uuid4().hex[:6]
     tenant, key = create_test_tenant_and_key(db_session, f"tenant_del_fail_{unique_suffix}")
     client = TestClient(app)
@@ -670,6 +651,7 @@ def test_collection_deletion_fails_visibly_when_chromadb_raises(db_session, monk
 
     # Mock client.delete_collection to simulate unexpected ChromaDB disk/database failure
     from chroma import get_chroma_client
+
     chroma_client = get_chroma_client()
 
     def mock_failing_delete(coll_target):
@@ -688,7 +670,9 @@ def test_collection_deletion_fails_visibly_when_chromadb_raises(db_session, monk
         .filter(DocumentRecord.tenant_id == tenant.id, DocumentRecord.collection_name == coll_name)
         .all()
     )
-    assert len(remaining_docs) == len(initial_docs), "Relational records must not be deleted if ChromaDB deletion failed"
+    assert len(remaining_docs) == len(initial_docs), (
+        "Relational records must not be deleted if ChromaDB deletion failed"
+    )
 
     # Restore monkeypatch and execute genuine deletion
     monkeypatch.undo()
@@ -705,18 +689,16 @@ def test_collection_deletion_fails_visibly_when_chromadb_raises(db_session, monk
     assert len(cleaned_docs) == 0
 
 
-def test_critic_exact_pair_no_aliasing_and_isolation(db_session):
+def test_disjoint_dot_namespace_prevents_hash_tail_aliasing(db_session):
     """
-    Finding 1 End-to-End Regression Test:
-    Verify that the critic's exact pair:
+    Verify that a long hashed collection name and a short name matching its hash tail:
     - Long name: 'quarterly_reports_finances_2026_abcdef' (38 chars)
     - Short name: 'quarterly_reports__3de5f53a' (27 chars)
     do NOT alias or collide in ChromaDB or relational storage.
     Each collection retains its own distinct documents and can be queried independently.
     """
-    import uuid
     unique_suffix = uuid.uuid4().hex[:6]
-    tenant, key = create_test_tenant_and_key(db_session, f"t_critic_{unique_suffix}")
+    _tenant, key = create_test_tenant_and_key(db_session, f"t_namespace_{unique_suffix}")
     client = TestClient(app)
     client.headers.update({"X-API-Key": key})
 
@@ -777,7 +759,6 @@ def test_critic_exact_pair_no_aliasing_and_isolation(db_session):
 
 def test_collection_deletion_fails_visibly_when_chromadb_raises_unexpected_value_error(db_session, monkeypatch):
     """
-    Round 6 Finding 1 Regression Test:
     Verify that if ChromaDB raises a ValueError that is NOT 'does not exist' (e.g. internal schema or parameter error),
     the endpoint does NOT treat it as already removed, returns HTTP 500, and preserves relational records.
     """
@@ -806,6 +787,7 @@ def test_collection_deletion_fails_visibly_when_chromadb_raises_unexpected_value
 
     # Mock client.delete_collection to raise an unexpected ValueError (not "does not exist")
     from chroma import get_chroma_client
+
     chroma_client = get_chroma_client()
 
     def mock_unexpected_value_error(coll_target):
@@ -840,7 +822,6 @@ def test_collection_deletion_fails_visibly_when_chromadb_raises_unexpected_value
 
 def test_collection_deletion_fails_visibly_when_bm25_file_removal_fails(db_session, monkeypatch):
     """
-    Round 6 Finding 2 Regression Test:
     Verify that if ChromaDB collection is deleted but the BM25 index file removal fails (e.g. PermissionError),
     the endpoint propagates the failure with HTTP 500 and preserves relational records to prevent retaining
     orphaned plaintext chunks without reporting incomplete cleanup.
@@ -903,7 +884,6 @@ def test_collection_deletion_fails_visibly_when_bm25_file_removal_fails(db_sessi
 
 def test_unconditional_physical_length_invariants_for_arbitrary_tenant_id_lengths():
     """
-    Round 6 & 7 Edge Case Test:
     Verify that get_scoped_collection_name unconditionally guarantees total length <= 63
     across any tenant ID length up to 64 characters and any collection name length up to 45 characters,
     with normalized_tid deriving 128-bit cryptographic tokens (32 hex chars) for long IDs.
@@ -928,7 +908,6 @@ def test_unconditional_physical_length_invariants_for_arbitrary_tenant_id_length
 
 def test_cross_tenant_isolation_with_engineered_shared_namespace(db_session, monkeypatch):
     """
-    Finding 1 Regression Test:
     Verify that even if two distinct long tenant IDs are engineered to share the same
     normalized physical collection namespace, cross-tenant isolation guarantees hold:
     1. Tenant A uploads a document to 'shared_vault'.
@@ -938,14 +917,14 @@ def test_cross_tenant_isolation_with_engineered_shared_namespace(db_session, mon
     5. Tenant A can query 'shared_vault' and retrieve its documents.
     6. Tenant A can delete 'shared_vault' with HTTP 200.
     """
-    import uuid
     from auth import TenantContext
+
     suffix = uuid.uuid4().hex[:6]
     id_a = f"tenant_long_alpha_{suffix}_{'a' * 24}"
     id_b = f"tenant_long_beta_{suffix}_{'b' * 24}"
 
-    tenant_a, key_a = create_test_tenant_and_key(db_session, f"Tenant Long Alpha {suffix}", custom_id=id_a)
-    tenant_b, key_b = create_test_tenant_and_key(db_session, f"Tenant Long Beta {suffix}", custom_id=id_b)
+    _tenant_a, key_a = create_test_tenant_and_key(db_session, f"Tenant Long Alpha {suffix}", custom_id=id_a)
+    _tenant_b, key_b = create_test_tenant_and_key(db_session, f"Tenant Long Beta {suffix}", custom_id=id_b)
 
     # Both long IDs derive 32-char (128-bit) normalized_tid tokens
     ctx_a = TenantContext(tenant_id=id_a, tenant_name="Alpha", api_key_id="ka", key_prefix="ska", rate_limit_rpm=60)
@@ -1026,15 +1005,14 @@ def test_cross_tenant_isolation_with_engineered_shared_namespace(db_session, mon
 
 def test_collection_deletion_cleans_orphaned_legacy_bm25_pickle(db_session):
     """
-    Finding 2 Regression Test:
     Verify that an orphaned legacy .pkl BM25 file on disk is cleanly detected and removed
     by DELETE /collections/{name} even if no ChromaDB vector collection and no relational
     DocumentRecord rows exist.
     """
     import pickle
-    import uuid
+
     from auth import TenantContext
-    from config import CHROMA_PATH
+    from config import BM25_PATH
 
     suffix = uuid.uuid4().hex[:6]
     tenant, api_key = create_test_tenant_and_key(db_session, f"pickle_clean_tenant_{suffix}")
@@ -1042,7 +1020,9 @@ def test_collection_deletion_cleans_orphaned_legacy_bm25_pickle(db_session):
     client.headers.update({"X-API-Key": api_key})
 
     coll_name = "stale_pkl_coll"
-    ctx = TenantContext(tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60)
+    ctx = TenantContext(
+        tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60
+    )
     scoped_coll = ctx.get_scoped_collection_name(coll_name)
 
     # Ensure no vector collection and no relational records exist
@@ -1058,12 +1038,13 @@ def test_collection_deletion_cleans_orphaned_legacy_bm25_pickle(db_session):
     db_session.commit()
 
     # Ensure no .json file exists
-    json_path = os.path.join(CHROMA_PATH, f"{scoped_coll}_bm25.json")
+    os.makedirs(BM25_PATH, exist_ok=True)
+    json_path = os.path.join(BM25_PATH, f"{scoped_coll}_bm25.json")
     if os.path.exists(json_path):
         os.remove(json_path)
 
     # Create an orphaned .pkl file with verified tenant ownership
-    pkl_path = os.path.join(CHROMA_PATH, f"{scoped_coll}_bm25.pkl")
+    pkl_path = os.path.join(BM25_PATH, f"{scoped_coll}_bm25.pkl")
     with open(pkl_path, "wb") as f:
         pickle.dump({"tenant_id": tenant.id, "dummy": "legacy index data"}, f)
     assert os.path.exists(pkl_path)
@@ -1076,16 +1057,15 @@ def test_collection_deletion_cleans_orphaned_legacy_bm25_pickle(db_session):
 
 def test_query_fails_closed_when_metadata_absent_and_foreign_docs_exist(db_session):
     """
-    Round 8 Finding 1 Regression Test:
-    Verify that if ChromaDB collection metadata lacks 'tenant_id', is_collection_accessible_to_tenant
+    Verify that if ChromaDB collection metadata lacks 'tenant_id', resolve_chroma_collection_ownership
     evaluates foreign DocumentRecord rows first and fails closed (denies access), preventing
     shared or collided collection chunk leakage across tenants.
     """
-    import uuid
     from auth import TenantContext
+
     suffix = uuid.uuid4().hex[:6]
     tenant_a, key_a = create_test_tenant_and_key(db_session, f"leak_victim_{suffix}")
-    tenant_b, key_b = create_test_tenant_and_key(db_session, f"leak_attacker_{suffix}")
+    _tenant_b, key_b = create_test_tenant_and_key(db_session, f"leak_attacker_{suffix}")
 
     client_a = TestClient(app)
     client_a.headers.update({"X-API-Key": key_a})
@@ -1106,7 +1086,9 @@ def test_query_fails_closed_when_metadata_absent_and_foreign_docs_exist(db_sessi
 
     # Simulate collection metadata lacking 'tenant_id' in ChromaDB
     chroma_client = main.get_chroma_client()
-    ctx_a = TenantContext(tenant_id=tenant_a.id, tenant_name=tenant_a.name, api_key_id="ka", key_prefix="ska", rate_limit_rpm=60)
+    ctx_a = TenantContext(
+        tenant_id=tenant_a.id, tenant_name=tenant_a.name, api_key_id="ka", key_prefix="ska", rate_limit_rpm=60
+    )
     scoped_a = ctx_a.get_scoped_collection_name(coll_name)
     coll = chroma_client.get_collection(scoped_a)
     coll.modify(metadata={"source_category": "untracked"})  # Strip tenant_id from Chroma metadata
@@ -1129,11 +1111,9 @@ def test_query_fails_closed_when_metadata_absent_and_foreign_docs_exist(db_sessi
 
 def test_reset_preserves_records_when_chromadb_deletion_fails(db_session, monkeypatch):
     """
-    Round 8 Finding 2 Regression Test:
     Verify that POST /reset preserves relational DocumentRecord rows and returns HTTP 500
     when physical deletion in ChromaDB fails, preventing silent or partial data loss.
     """
-    import uuid
     suffix = uuid.uuid4().hex[:6]
     tenant, key = create_test_tenant_and_key(db_session, f"reset_chroma_fail_{suffix}")
     client = TestClient(app)
@@ -1150,10 +1130,14 @@ def test_reset_preserves_records_when_chromadb_deletion_fails(db_session, monkey
     assert res_up.status_code == 200
 
     # Ensure document record exists in DB
-    records = db_session.query(DocumentRecord).filter(
-        DocumentRecord.tenant_id == tenant.id,
-        DocumentRecord.collection_name == coll_name,
-    ).all()
+    records = (
+        db_session.query(DocumentRecord)
+        .filter(
+            DocumentRecord.tenant_id == tenant.id,
+            DocumentRecord.collection_name == coll_name,
+        )
+        .all()
+    )
     assert len(records) > 0
 
     # Mock ChromaDB delete_collection to simulate failure
@@ -1172,10 +1156,14 @@ def test_reset_preserves_records_when_chromadb_deletion_fails(db_session, monkey
     assert "Relational records were preserved" in res_reset.json()["detail"]
 
     # Verify relational DocumentRecord rows are PRESERVED in DB!
-    preserved_records = db_session.query(DocumentRecord).filter(
-        DocumentRecord.tenant_id == tenant.id,
-        DocumentRecord.collection_name == coll_name,
-    ).all()
+    preserved_records = (
+        db_session.query(DocumentRecord)
+        .filter(
+            DocumentRecord.tenant_id == tenant.id,
+            DocumentRecord.collection_name == coll_name,
+        )
+        .all()
+    )
     assert len(preserved_records) == len(records)
 
     # Clean up with restored delete
@@ -1185,11 +1173,9 @@ def test_reset_preserves_records_when_chromadb_deletion_fails(db_session, monkey
 
 def test_reset_preserves_records_when_bm25_deletion_fails(db_session, monkeypatch):
     """
-    Round 8 Finding 2 Regression Test:
     Verify that POST /reset preserves relational DocumentRecord rows and returns HTTP 500
     when physical deletion of BM25 sparse index fails.
     """
-    import uuid
     suffix = uuid.uuid4().hex[:6]
     tenant, key = create_test_tenant_and_key(db_session, f"reset_bm25_fail_{suffix}")
     client = TestClient(app)
@@ -1205,9 +1191,9 @@ def test_reset_preserves_records_when_bm25_deletion_fails(db_session, monkeypatc
     )
     assert res_up.status_code == 200
 
-    # Mock delete_bm25_index to raise IOError
+    # Mock delete_bm25_index to raise OSError
     def mock_bm25_delete_fail(c_name):
-        raise IOError(f"Simulated permission denied unlinking BM25 file for '{c_name}'")
+        raise OSError(f"Simulated permission denied unlinking BM25 file for '{c_name}'")
 
     monkeypatch.setattr(main, "delete_bm25_index", mock_bm25_delete_fail)
 
@@ -1217,23 +1203,26 @@ def test_reset_preserves_records_when_bm25_deletion_fails(db_session, monkeypatc
     assert "Relational records were preserved" in res_reset.json()["detail"]
 
     # Verify records preserved
-    preserved = db_session.query(DocumentRecord).filter(
-        DocumentRecord.tenant_id == tenant.id,
-        DocumentRecord.collection_name == coll_name,
-    ).all()
+    preserved = (
+        db_session.query(DocumentRecord)
+        .filter(
+            DocumentRecord.tenant_id == tenant.id,
+            DocumentRecord.collection_name == coll_name,
+        )
+        .all()
+    )
     assert len(preserved) > 0
 
 
 def test_delete_collection_rejects_unowned_orphaned_bm25_sidecar(db_session):
     """
-    Round 8 Finding 3 Regression Test:
     Verify that DELETE /collections/{name} rejects deletion with HTTP 404 if an orphaned
     BM25 file exists on disk but belongs to a different tenant or cannot be verified.
     """
     import json
-    import uuid
+
     from auth import TenantContext
-    from config import CHROMA_PATH
+    from config import BM25_PATH
 
     suffix = uuid.uuid4().hex[:6]
     tenant_a, key_a = create_test_tenant_and_key(db_session, f"sidecar_owner_{suffix}")
@@ -1246,11 +1235,14 @@ def test_delete_collection_rejects_unowned_orphaned_bm25_sidecar(db_session):
     client_b.headers.update({"X-API-Key": key_b})
 
     coll_name = "orphaned_vault"
-    ctx_b = TenantContext(tenant_id=tenant_b.id, tenant_name=tenant_b.name, api_key_id="kb", key_prefix="skb", rate_limit_rpm=60)
+    ctx_b = TenantContext(
+        tenant_id=tenant_b.id, tenant_name=tenant_b.name, api_key_id="kb", key_prefix="skb", rate_limit_rpm=60
+    )
     scoped_b = ctx_b.get_scoped_collection_name(coll_name)
 
     # Create an orphaned BM25 file where sidecar specifies Tenant A as owner
-    json_path = os.path.join(CHROMA_PATH, f"{scoped_b}_bm25.json")
+    os.makedirs(BM25_PATH, exist_ok=True)
+    json_path = os.path.join(BM25_PATH, f"{scoped_b}_bm25.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"tenant_id": tenant_a.id, "corpus_chunk_ids": [], "chunks": []}, f)
     assert os.path.exists(json_path)
@@ -1269,24 +1261,23 @@ def test_delete_collection_rejects_unowned_orphaned_bm25_sidecar(db_session):
 
 def test_pre_migration_v6_collection_backward_compatibility(db_session):
     """
-    Round 8 Compatibility Regression Test:
     Verify that collections created under the v6 scheme (where tenant IDs > 32 characters
     were unhashed for 33-36 chars or used tid[:24] + sha256[:8]) remain discoverable
     in GET /collections, queryable in POST /query, and deletable in DELETE /collections/{name}.
     """
-    import hashlib
-    import uuid
     from auth import TenantContext
     from bm25 import build_and_save_bm25_index
 
     # Create tenant with 36-char ID
     long_tid = f"tenant_{uuid.uuid4().hex[:29]}"  # length = 36
-    tenant, key = create_test_tenant_and_key(db_session, f"v6_compat_tenant", custom_id=long_tid)
+    tenant, key = create_test_tenant_and_key(db_session, "v6_compat_tenant", custom_id=long_tid)
     client = TestClient(app)
     client.headers.update({"X-API-Key": key})
 
     coll_name = "v6_legacy_docs"
-    ctx = TenantContext(tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60)
+    ctx = TenantContext(
+        tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60
+    )
     v6_scoped_name = ctx.get_pre_migration_scoped_collection_name(coll_name)
     assert v6_scoped_name is not None
     assert v6_scoped_name.startswith(f"t_{tenant.id}_")
@@ -1352,25 +1343,26 @@ def test_pre_migration_v6_collection_backward_compatibility(db_session):
 
 def test_reset_never_deletes_foreign_collection_or_bm25_when_metadata_absent(db_session):
     """
-    Round 9 Finding 1 Regression Test:
     Verify that if a ChromaDB collection and on-disk BM25 index lack metadata,
     POST /reset invoked by Tenant B NEVER deletes Tenant A's physical collection or BM25 index.
     Fails closed: when candidate_logicals is empty for caller, absence of evidence is NOT treated as caller ownership.
     """
     import json
-    import uuid
+
     from auth import TenantContext
-    from config import CHROMA_PATH
+    from config import BM25_PATH
 
     suffix = uuid.uuid4().hex[:6]
-    tenant_a, key_a = create_test_tenant_and_key(db_session, f"reset_target_a_{suffix}")
-    tenant_b, key_b = create_test_tenant_and_key(db_session, f"reset_caller_b_{suffix}")
+    tenant_a, _key_a = create_test_tenant_and_key(db_session, f"reset_target_a_{suffix}")
+    _tenant_b, key_b = create_test_tenant_and_key(db_session, f"reset_caller_b_{suffix}")
 
     client_b = TestClient(app)
     client_b.headers.update({"X-API-Key": key_b})
 
     coll_name = f"unannotated_{suffix}"
-    ctx_a = TenantContext(tenant_id=tenant_a.id, tenant_name=tenant_a.name, api_key_id="ka", key_prefix="ska", rate_limit_rpm=60)
+    ctx_a = TenantContext(
+        tenant_id=tenant_a.id, tenant_name=tenant_a.name, api_key_id="ka", key_prefix="ska", rate_limit_rpm=60
+    )
     scoped_a = ctx_a.get_scoped_collection_name(coll_name)
 
     # Create Chroma collection for Tenant A without tenant_id in metadata (simulating unannotated/legacy collection)
@@ -1383,7 +1375,8 @@ def test_reset_never_deletes_foreign_collection_or_bm25_when_metadata_absent(db_
     )
 
     # Create BM25 index on disk with NO tenant_id
-    json_path = os.path.join(CHROMA_PATH, f"{scoped_a}_bm25.json")
+    os.makedirs(BM25_PATH, exist_ok=True)
+    json_path = os.path.join(BM25_PATH, f"{scoped_a}_bm25.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"corpus_chunk_ids": [f"chunk_a_{suffix}"], "chunks": ["Confidential corporate data"]}, f)
 
@@ -1407,7 +1400,9 @@ def test_reset_never_deletes_foreign_collection_or_bm25_when_metadata_absent(db_
 
         # Verify Tenant A's ChromaDB collection still exists!
         existing_colls = {c.name for c in chroma_client.list_collections()}
-        assert scoped_a in existing_colls, f"Foreign unannotated collection '{scoped_a}' was deleted by Tenant B /reset!"
+        assert scoped_a in existing_colls, (
+            f"Foreign unannotated collection '{scoped_a}' was deleted by Tenant B /reset!"
+        )
 
         # Verify Tenant A's BM25 index file on disk still exists!
         assert os.path.exists(json_path), f"Foreign BM25 index '{json_path}' was deleted by Tenant B /reset!"
@@ -1421,24 +1416,21 @@ def test_reset_never_deletes_foreign_collection_or_bm25_when_metadata_absent(db_
         assert doc_still_exists is not None
     finally:
         # Cleanup
-        try:
+        with contextlib.suppress(Exception):
             chroma_client.delete_collection(scoped_a)
-        except Exception:
-            pass
         if os.path.exists(json_path):
             os.remove(json_path)
 
 
 def test_ownership_check_never_deserializes_pickle(db_session, monkeypatch):
     """
-    Round 9 Finding 3 Regression Test:
     Verify that ownership resolution and management endpoints NEVER deserialize pickles
     (prohibiting pickle.load and pickle.loads to permanently prevent RCE).
     """
     import pickle
-    import uuid
+
     from auth import TenantContext
-    from config import CHROMA_PATH
+    from config import BM25_PATH
 
     def mock_disallowed_pickle_load(*args, **kwargs):
         raise RuntimeError("SECURITY_VIOLATION: pickle.load() was called during ownership inspection!")
@@ -1456,11 +1448,14 @@ def test_ownership_check_never_deserializes_pickle(db_session, monkeypatch):
     client.headers.update({"X-API-Key": key})
 
     coll_name = f"no_pickle_coll_{suffix}"
-    ctx = TenantContext(tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60)
+    ctx = TenantContext(
+        tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60
+    )
     scoped_coll = ctx.get_scoped_collection_name(coll_name)
 
     # Place a dummy .pkl file on disk
-    pkl_path = os.path.join(CHROMA_PATH, f"{scoped_coll}_bm25.pkl")
+    os.makedirs(BM25_PATH, exist_ok=True)
+    pkl_path = os.path.join(BM25_PATH, f"{scoped_coll}_bm25.pkl")
     with open(pkl_path, "wb") as f:
         # Write dummy binary content
         f.write(b"NOT_A_SAFE_PICKLE_OR_MALICIOUS_PAYLOAD")
@@ -1492,24 +1487,25 @@ def test_ownership_check_never_deserializes_pickle(db_session, monkeypatch):
 
 def test_second_bm25_cleanup_pass_never_deletes_unowned_sidecar(db_session):
     """
-    Round 9 Finding 2 Regression Test:
     Verify that the second BM25 cleanup pass in /reset does NOT delete orphaned or foreign
     BM25 files without authoritative ownership verification.
     """
     import json
-    import uuid
+
     from auth import TenantContext
-    from config import CHROMA_PATH
+    from config import BM25_PATH
 
     suffix = uuid.uuid4().hex[:6]
-    tenant_a, key_a = create_test_tenant_and_key(db_session, f"pass2_owner_{suffix}")
+    tenant_a, _key_a = create_test_tenant_and_key(db_session, f"pass2_owner_{suffix}")
     tenant_b, key_b = create_test_tenant_and_key(db_session, f"pass2_intruder_{suffix}")
 
     client_b = TestClient(app)
     client_b.headers.update({"X-API-Key": key_b})
 
     coll_name = f"unowned_sidecar_{suffix}"
-    ctx_b = TenantContext(tenant_id=tenant_b.id, tenant_name=tenant_b.name, api_key_id="kb", key_prefix="skb", rate_limit_rpm=60)
+    ctx_b = TenantContext(
+        tenant_id=tenant_b.id, tenant_name=tenant_b.name, api_key_id="kb", key_prefix="skb", rate_limit_rpm=60
+    )
     scoped_b = ctx_b.get_scoped_collection_name(coll_name)
 
     # Seed DocumentRecord for Tenant B with logical name 'coll_name'
@@ -1526,15 +1522,19 @@ def test_second_bm25_cleanup_pass_never_deletes_unowned_sidecar(db_session):
     db_session.commit()
 
     # Create an orphaned BM25 file matching scoped_b, BUT owned by Tenant A
-    json_path = os.path.join(CHROMA_PATH, f"{scoped_b}_bm25.json")
+    os.makedirs(BM25_PATH, exist_ok=True)
+    json_path = os.path.join(BM25_PATH, f"{scoped_b}_bm25.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"tenant_id": tenant_a.id, "corpus_chunk_ids": [], "chunks": []}, f)
 
     try:
         # Tenant B calls POST /reset
         res_reset = client_b.post("/reset")
+        assert res_reset.status_code == 200
         # Since Tenant A's BM25 file was foreign and not owned by B, it must NOT be deleted
-        assert os.path.exists(json_path), f"Foreign BM25 sidecar '{json_path}' was deleted during second pass of /reset!"
+        assert os.path.exists(json_path), (
+            f"Foreign BM25 sidecar '{json_path}' was deleted during second pass of /reset!"
+        )
     finally:
         if os.path.exists(json_path):
             os.remove(json_path)
@@ -1548,7 +1548,6 @@ def test_unknown_ownership_denied_across_all_endpoints(db_session):
     - Never queried in POST /query (0 sources returned)
     - Never deleted in DELETE /collections/{name} (HTTP 404 returned)
     """
-    import uuid
     from auth import TenantContext
 
     suffix = uuid.uuid4().hex[:6]
@@ -1557,7 +1556,9 @@ def test_unknown_ownership_denied_across_all_endpoints(db_session):
     client.headers.update({"X-API-Key": key})
 
     coll_name = f"unknown_vault_{suffix}"
-    ctx = TenantContext(tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60)
+    ctx = TenantContext(
+        tenant_id=tenant.id, tenant_name=tenant.name, api_key_id="k", key_prefix="sk", rate_limit_rpm=60
+    )
     scoped_coll = ctx.get_scoped_collection_name(coll_name)
 
     # Ensure no vector collection and no relational records exist for caller
@@ -1583,9 +1584,3 @@ def test_unknown_ownership_denied_across_all_endpoints(db_session):
     res_del = client.delete(f"/collections/{coll_name}")
     assert res_del.status_code == 404
     assert f"Collection not found: {coll_name}" in res_del.json()["detail"]
-
-
-
-
-
-
