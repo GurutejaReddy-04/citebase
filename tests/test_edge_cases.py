@@ -68,7 +68,6 @@ def test_upload_missing_filename(client):
             file=mock_file,
             collection_name="test_edge_coll",
             tenant=mock_tenant,
-            db=MagicMock(),
         )
     assert exc_info.value.status_code == 400
     assert "Only PDF files are supported" in exc_info.value.detail

@@ -1,5 +1,5 @@
 """
-Comprehensive Test Suite for Phase 9: Asynchronous Ingestion & Task Management.
+Test Suite for Asynchronous Ingestion & Task Management.
 
 Tests:
 1. Async PDF upload returning HTTP 202 Accepted with task_id
@@ -12,10 +12,12 @@ Tests:
 """
 
 import datetime
-from datetime import timezone, timedelta
 import os
 import sys
 import time
+import uuid
+from datetime import timedelta, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -25,8 +27,9 @@ sys.path.insert(0, os.path.abspath("backend"))
 import main
 from auth import generate_api_key
 from database import SessionLocal
+from ingest import IngestResult
 from main import app
-from models import ApiKey, IngestionTask, Tenant, generate_uuid, get_utc_now
+from models import ApiKey, IngestionTask, Tenant, generate_uuid
 
 # Mock generator so tests run independently of Gemini API quota
 main.generate_answer = lambda q, ctx: f"Mock Grounded Answer with {len(ctx)} sources for: {q}"
@@ -35,6 +38,7 @@ main.generate_answer = lambda q, ctx: f"Mock Grounded Answer with {len(ctx)} sou
 def make_test_pdf(text: str = "Async Ingestion Specification Document") -> bytes:
     """Generate in-memory valid PDF containing text using PyMuPDF."""
     import fitz
+
     doc = fitz.open()
     page = doc.new_page()
     page.insert_text((50, 100), text, fontsize=12)
@@ -76,20 +80,22 @@ def create_tenant_and_client(tenant_name: str) -> tuple[str, TestClient]:
 
 def test_async_upload_returns_202_and_polls_completed():
     """Verify POST /upload responds immediately with 202 Accepted and task transitions to completed."""
-    tenant_id, client = create_tenant_and_client("async_tenant_alpha")
+    suffix = uuid.uuid4().hex[:6]
+    _tenant_id, client = create_tenant_and_client(f"async_tenant_alpha_{suffix}")
     pdf_data = make_test_pdf("Asynchronous Background Document Ingestion Content Alpha.")
 
+    coll_name = f"async_coll_alpha_{suffix}"
     res_upload = client.post(
         "/upload",
         files={"file": ("async_alpha.pdf", pdf_data, "application/pdf")},
-        data={"collection_name": "async_coll_alpha", "doc_title": "Async Alpha Doc"},
+        data={"collection_name": coll_name, "doc_title": "Async Alpha Doc"},
     )
 
     assert res_upload.status_code == 202
     data = res_upload.json()
     assert "task_id" in data
-    assert data["status"] == "processing"
-    assert data["collection"] == "async_coll_alpha"
+    assert data["status"] == "pending"
+    assert data["collection"] == coll_name
 
     task_id = data["task_id"]
 
@@ -113,7 +119,7 @@ def test_async_upload_returns_202_and_polls_completed():
 
 def test_query_after_async_ingest():
     """Verify document ingested asynchronously is retrievable via POST /query."""
-    tenant_id, client = create_tenant_and_client("async_tenant_beta")
+    _tenant_id, client = create_tenant_and_client("async_tenant_beta")
     pdf_data = make_test_pdf("Unique Token Beta-998877: High throughput asynchronous batch streaming.")
 
     res_upload = client.post(
@@ -149,8 +155,8 @@ def test_query_after_async_ingest():
 
 def test_cross_tenant_task_isolation():
     """Verify Tenant B cannot view or poll Tenant A's async ingestion tasks."""
-    tenant_a_id, client_a = create_tenant_and_client("task_victim_tenant")
-    tenant_b_id, client_b = create_tenant_and_client("task_attacker_tenant")
+    _tenant_a_id, client_a = create_tenant_and_client("task_victim_tenant")
+    _tenant_b_id, client_b = create_tenant_and_client("task_attacker_tenant")
 
     pdf_data = make_test_pdf("Victim Private Task Content.")
     res_upload = client_a.post(
@@ -233,7 +239,7 @@ def test_active_task_with_recent_heartbeat_not_stale():
 
 def test_sync_flag_gated_to_dev_only(monkeypatch):
     """Verify sync=true is only honored when ENV == 'development' and returns 202 in production."""
-    tenant, client = create_tenant_and_client("sync_gate_tenant")
+    _tenant, client = create_tenant_and_client("sync_gate_tenant")
     pdf_data = make_test_pdf("Sync Gating Test Content.")
 
     # 1. Dev Mode (ENV == 'development'): sync=true returns HTTP 200 immediately
@@ -254,12 +260,12 @@ def test_sync_flag_gated_to_dev_only(monkeypatch):
         data={"collection_name": "sync_prod_coll"},
     )
     assert res_prod.status_code == 202
-    assert res_prod.json()["status"] == "processing"
+    assert res_prod.json()["status"] == "pending"
 
 
 def test_failed_task_handling(monkeypatch):
     """Verify background ingestion failures update task status to 'failed' with error details."""
-    tenant, client = create_tenant_and_client("failure_test_tenant")
+    _tenant, client = create_tenant_and_client("failure_test_tenant")
     pdf_data = make_test_pdf("Will fail intentionally.")
 
     # Mock ingest_pdf to simulate an unexpected parser failure
@@ -281,7 +287,10 @@ def test_failed_task_handling(monkeypatch):
         res = client.get(f"/tasks/{task_id}")
         data = res.json()
         if data["status"] == "failed":
-            assert "PDF parsing failed" in data["error_message"] or "Simulated corruption in PyMuPDF" in data["error_message"]
+            assert (
+                "PDF parsing failed" in data["error_message"]
+                or "Simulated corruption in PyMuPDF" in data["error_message"]
+            )
             break
         time.sleep(0.1)
 
@@ -292,9 +301,10 @@ def test_worker_heartbeat_periodically_updates_timestamp_during_ingest(monkeypat
     during long-running ingestion, preventing false staleness reports.
     """
     import threading
-    from tasks import run_background_ingest, _run_heartbeat
 
-    tenant_id, client = create_tenant_and_client("hb_active_tenant")
+    from tasks import _run_heartbeat
+
+    tenant_id, _client = create_tenant_and_client("hb_active_tenant")
     db = SessionLocal()
     task_id = generate_uuid()
     initial_time = datetime.datetime.now(timezone.utc) - timedelta(seconds=10)
@@ -341,7 +351,7 @@ def test_worker_reconciles_poller_marked_stale_status(monkeypatch, tmp_path):
     """
     from tasks import run_background_ingest
 
-    tenant_id, client = create_tenant_and_client("reconcile_tenant")
+    tenant_id, _client = create_tenant_and_client("reconcile_tenant")
     task_id = generate_uuid()
 
     dummy_pdf = tmp_path / "reconcile.pdf"
@@ -372,7 +382,7 @@ def test_worker_reconciles_poller_marked_stale_status(monkeypatch, tmp_path):
                 poller_db.commit()
         finally:
             poller_db.close()
-        return "Ingested 5 chunks from document"
+        return IngestResult(message="Ingested 5 chunks from document", chunks_added=5, skipped=False)
 
     monkeypatch.setattr("tasks.ingest_pdf", mock_slow_ingest_with_poller_stale)
 
@@ -406,6 +416,7 @@ def test_slow_worker_heartbeat_prevents_staleness_under_continuous_polling(monke
     and advancing timestamps, transitioning cleanly to 'completed'.
     """
     import threading
+
     from tasks import run_background_ingest
 
     tenant_id, client = create_tenant_and_client("slow_worker_poll_tenant")
@@ -430,7 +441,7 @@ def test_slow_worker_heartbeat_prevents_staleness_under_continuous_polling(monke
     # Mock ingest_pdf to simulate a slow 0.35s parser while heartbeat fires every 0.05s
     def mock_slow_parser(*args, **kwargs):
         time.sleep(0.35)
-        return "Ingested 8 chunks from document"
+        return IngestResult(message="Ingested 8 chunks from document", chunks_added=8, skipped=False)
 
     monkeypatch.setattr("tasks.ingest_pdf", mock_slow_parser)
 
@@ -515,7 +526,7 @@ def test_heartbeat_thread_shuts_down_on_worker_completion_and_error(monkeypatch,
     """
     from tasks import run_background_ingest
 
-    tenant_id, client = create_tenant_and_client("hb_shutdown_tenant")
+    tenant_id, _client = create_tenant_and_client("hb_shutdown_tenant")
     task_id = generate_uuid()
     dummy_pdf = tmp_path / "hb_shutdown.pdf"
     dummy_pdf.write_bytes(make_test_pdf("Heartbeat shutdown test document."))
@@ -567,3 +578,99 @@ def test_heartbeat_thread_shuts_down_on_worker_completion_and_error(monkeypatch,
         db_check.close()
 
 
+def test_late_worker_pickup_clears_stale_fields_and_ignores_terminal_tasks(monkeypatch, tmp_path):
+    """Late pickup from stale resets error_message and completed_at; terminal tasks are skipped."""
+    from tasks import run_background_ingest
+
+    tenant_id, _client = create_tenant_and_client("late_pickup_tenant")
+    stale_task_id = generate_uuid()
+    completed_task_id = generate_uuid()
+
+    dummy_pdf = tmp_path / "late_pickup.pdf"
+    dummy_pdf.write_bytes(make_test_pdf("Late pickup stale clearing content."))
+
+    past = datetime.datetime.now(timezone.utc) - timedelta(minutes=10)
+    db = SessionLocal()
+    try:
+        stale_task = IngestionTask(
+            id=stale_task_id,
+            tenant_id=tenant_id,
+            collection_name="late_coll",
+            filename="late_pickup.pdf",
+            status="stale",
+            error_message="Task timed out waiting for worker pickup.",
+            created_at=past,
+            updated_at=past,
+            completed_at=past,
+        )
+        done_task = IngestionTask(
+            id=completed_task_id,
+            tenant_id=tenant_id,
+            collection_name="late_coll",
+            filename="done.pdf",
+            status="completed",
+            total_chunks=3,
+            error_message=None,
+            created_at=past,
+            updated_at=past,
+            completed_at=past,
+        )
+        db.add_all([stale_task, done_task])
+        db.commit()
+    finally:
+        db.close()
+
+    midflight_snapshot: dict[str, object] = {}
+
+    def _inspecting_ingest(*args, **kwargs):
+        check_db = SessionLocal()
+        try:
+            row = check_db.query(IngestionTask).filter(IngestionTask.id == stale_task_id).one()
+            midflight_snapshot["status"] = row.status
+            midflight_snapshot["error_message"] = row.error_message
+            midflight_snapshot["completed_at"] = row.completed_at
+        finally:
+            check_db.close()
+        return IngestResult(message="Ingested 4 chunks", chunks_added=4, skipped=False)
+
+    monkeypatch.setattr("tasks.ingest_pdf", _inspecting_ingest)
+
+    run_background_ingest(
+        task_id=stale_task_id,
+        tenant_id=tenant_id,
+        file_path=str(dummy_pdf),
+        scoped_coll=f"t_{tenant_id[:12]}_late_coll",
+        raw_coll="late_coll",
+        original_name="late_pickup.pdf",
+        doc_title="Late Pickup",
+        category="testing",
+        force=False,
+    )
+
+    assert midflight_snapshot == {
+        "status": "processing",
+        "error_message": None,
+        "completed_at": None,
+    }
+
+    # Terminal completed task must not re-run ingest_pdf or revert to processing
+    re_invoked = False
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal re_invoked
+        re_invoked = True
+        return IngestResult(message="Should not run", chunks_added=1, skipped=False)
+
+    monkeypatch.setattr("tasks.ingest_pdf", _fail_if_called)
+    run_background_ingest(
+        task_id=completed_task_id,
+        tenant_id=tenant_id,
+        file_path=str(dummy_pdf),
+        scoped_coll=f"t_{tenant_id[:12]}_late_coll",
+        raw_coll="late_coll",
+        original_name="done.pdf",
+        doc_title="Done Doc",
+        category="testing",
+        force=False,
+    )
+    assert re_invoked is False

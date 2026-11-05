@@ -24,8 +24,7 @@ import logging
 import os
 import re
 import time
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, suppress
 from typing import Any, AsyncGenerator, Optional
 from fastapi import (
     BackgroundTasks,
@@ -77,12 +76,17 @@ from exceptions import CollectionNotFoundError, IngestionError, TenantNotFoundEr
 from chroma import get_chroma_client
 from generator import generate_answer
 from ingest import ingest_pdf
-from models import ApiKey, DocumentRecord, IngestionTask, QueryLog, generate_uuid, get_utc_now
+from models import ApiKey, DocumentRecord, IngestionTask, QueryLog, generate_uuid
 from rate_limiter import check_rate_limit
 from redis_client import is_redis_fallback
 from reranker import rerank_documents
 from retriever import retrieve_context
-from tasks import run_background_ingest
+from tasks import (
+    mark_stale_tasks,
+    record_ingested_document,
+    run_background_ingest,
+    sweep_orphaned_tasks_on_startup,
+)
 from web_search import search_web
 from bm25 import delete_bm25_index
 from ownership import (
@@ -113,6 +117,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         bootstrap_default_tenant(db)
         if not AUTH_ENABLED:
             bootstrap_dev_tenant(db)
+        sweep_orphaned_tasks_on_startup(db)
     finally:
         db.close()
     yield
@@ -258,30 +263,30 @@ class TaskStatusResponse(BaseModel):
 
 @app.post("/upload", summary="Upload PDF for asynchronous ingestion (or sync in dev)")
 def upload_document(
-    response:        Response,
+    response: Response,
     background_tasks: BackgroundTasks,
-    file:            UploadFile           = File(...),
-    collection_name: str                  = Form(...),
-    force:           bool                 = Form(False),
-    doc_title:       Optional[str]        = Form(None),
-    category:        Optional[str]        = Form(None),
-    sync:            bool                 = Query(False, description="Run synchronously (development environment only)"),
-    tenant:          TenantContext        = Depends(check_rate_limit),
-    db:              Session              = Depends(get_db),
+    file: UploadFile = File(...),
+    collection_name: str = Form(...),
+    force: bool = Form(False),
+    doc_title: str | None = Form(None),
+    category: str | None = Form(None),
+    sync: bool = Query(False, description="Run synchronously (development environment only)"),
+    tenant: TenantContext = Depends(check_rate_limit),
 ) -> dict[str, Any]:
     """
     Upload and ingest a PDF document.
-    
+
     Default (Production):
     - Decoupled asynchronous processing via FastAPI BackgroundTasks.
     - Responds immediately with HTTP 202 Accepted and a `task_id`.
     - Polling status available at `GET /tasks/{task_id}`.
-    
+
     Sync Bypass (Development Only):
     - Honors `sync=true` ONLY when `ENV == 'development'`.
     - Otherwise strictly runs asynchronously to protect server throughput.
     """
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
+    safe_name = secure_filename(file.filename or "")
+    if not safe_name or not safe_name.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
     raw_coll = collection_name.strip()
@@ -289,54 +294,55 @@ def upload_document(
 
     scoped_coll = tenant.get_scoped_collection_name(raw_coll)
 
-    # Runtime collision check:
-    # 1. Intra-tenant collision: verify this physical collection is not already mapped to a different logical collection for this tenant
-    existing_other_colls = (
-        db.query(DocumentRecord.collection_name)
-        .filter(
-            DocumentRecord.tenant_id == tenant.tenant_id,
-            DocumentRecord.collection_name != raw_coll,
-        )
-        .distinct()
-        .all()
-    )
-    for (other_coll,) in existing_other_colls:
-        if tenant.get_scoped_collection_name(other_coll) == scoped_coll:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Collection name collision: '{raw_coll}' resolves to the same physical collection as existing collection '{other_coll}'.",
-            )
-
-    # 2. Cross-tenant collision guard: check if physical collection is already owned by or mapped to another tenant
     chroma_client = get_chroma_client()
     existing_chroma_colls = {c.name: c for c in chroma_client.list_collections()}
-    if scoped_coll in existing_chroma_colls:
-        ownership = resolve_chroma_collection_ownership(
-            phys_coll_name=scoped_coll,
-            tenant=tenant,
-            db=db,
-            existing_coll=existing_chroma_colls[scoped_coll],
-            candidate_logicals={raw_coll},
-        )
-        if ownership == ResourceOwnership.FOREIGN:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cross-tenant collection collision: physical collection for '{raw_coll}' is already owned by another tenant.",
-            )
 
-    safe_name = secure_filename(file.filename or "unnamed.pdf")
-    if not safe_name:
-        raise HTTPException(status_code=400, detail="Invalid filename.")
+    # Short-lived DB session for collision guards (released before disk I/O and embeddings)
+    with SessionLocal() as db:
+        # 1. Intra-tenant collision: verify physical collection is not mapped to another logical collection
+        existing_other_colls = (
+            db.query(DocumentRecord.collection_name)
+            .filter(
+                DocumentRecord.tenant_id == tenant.tenant_id,
+                DocumentRecord.collection_name != raw_coll,
+            )
+            .distinct()
+            .all()
+        )
+        for (other_coll,) in existing_other_colls:
+            if tenant.get_scoped_collection_name(other_coll) == scoped_coll:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Collection name collision: '{raw_coll}' resolves to the same physical collection as existing collection '{other_coll}'.",
+                )
+
+        # 2. Cross-tenant collision guard: check if physical collection is owned by another tenant
+        if scoped_coll in existing_chroma_colls:
+            ownership = resolve_chroma_collection_ownership(
+                phys_coll_name=scoped_coll,
+                tenant=tenant,
+                db=db,
+                existing_coll=existing_chroma_colls[scoped_coll],
+                candidate_logicals={raw_coll},
+            )
+            if ownership == ResourceOwnership.FOREIGN:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cross-tenant collection collision: physical collection for '{raw_coll}' is already owned by another tenant.",
+                )
 
     original_name = safe_name
     task_id = generate_uuid()
-    save_path = os.path.join(UPLOAD_DIR, f"{task_id}_{safe_name}")
+    upload_dir_abs = os.path.abspath(UPLOAD_DIR)
+    save_path = os.path.join(upload_dir_abs, f"{task_id}_{safe_name}")
 
-    if not os.path.abspath(save_path).startswith(os.path.abspath(UPLOAD_DIR)):
+    if os.path.commonpath([upload_dir_abs, os.path.abspath(save_path)]) != upload_dir_abs:
         raise HTTPException(status_code=400, detail="Invalid file destination path.")
 
-    MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", 50 * 1024 * 1024))
+    MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
     total_written = 0
+    header_buf = bytearray()
+    header_verified = False
     try:
         with open(save_path, "wb") as f:
             while chunk := file.file.read(8192):
@@ -349,17 +355,36 @@ def upload_document(
                         status_code=413,
                         detail=f"File exceeds maximum size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
                     )
+                if not header_verified:
+                    header_buf.extend(chunk[: 5 - len(header_buf)])
+                    if len(header_buf) >= 5:
+                        if bytes(header_buf[:5]) != b"%PDF-":
+                            f.close()
+                            if os.path.exists(save_path):
+                                os.remove(save_path)
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Invalid PDF file: missing %PDF- header.",
+                            )
+                        header_verified = True
                 f.write(chunk)
+        if not header_verified:
+            if os.path.exists(save_path):
+                os.remove(save_path)
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid PDF file: missing %PDF- header.",
+            )
     except HTTPException:
         raise
     except Exception as e:
         if os.path.exists(save_path):
-            try:
+            with suppress(OSError):
                 os.remove(save_path)
-            except Exception:
-                pass
-        logger.exception("Failed to write uploaded file to disk: %s", e)
-        raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
+        logger.exception("Failed to write uploaded file to disk")
+        raise HTTPException(
+            status_code=500, detail="An internal error occurred. Please try again or contact support."
+        ) from e
 
     # 1. Dev-Gated Synchronous Ingestion
     if sync and ENV == "development":
@@ -378,49 +403,56 @@ def upload_document(
                 category=category,
                 tenant_id=tenant.tenant_id,
             )
-            doc_record = DocumentRecord(
-                tenant_id=tenant.tenant_id,
-                collection_name=raw_coll,
-                filename=original_name,
-                doc_title=doc_title or original_name,
-                category=category or "uncategorized",
-                file_path=save_path,
-                upload_date=time.strftime("%Y-%m-%d"),
-            )
-            db.add(doc_record)
-            db.commit()
+            with SessionLocal() as db:
+                added = record_ingested_document(
+                    db,
+                    tenant_id=tenant.tenant_id,
+                    collection_name=raw_coll,
+                    filename=original_name,
+                    doc_title=doc_title,
+                    category=category,
+                    file_path=save_path,
+                    result=result,
+                )
+                if added:
+                    db.commit()
 
-            invalidate_tenant_cache(tenant.tenant_id)
+            if added:
+                invalidate_tenant_cache(tenant.tenant_id)
 
             response.status_code = status.HTTP_200_OK
             return {
                 "task_id": task_id,
                 "status": "completed",
-                "message": result,
+                "message": result.message,
+                "total_chunks": result.chunks_added,
                 "collection": raw_coll,
                 "doc_title": doc_title or original_name,
                 "category": category or "uncategorized",
                 "tenant": tenant.tenant_name,
             }
         except Exception as e:
-            logger.exception("Synchronous ingestion failed: %s", e)
-            raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
+            logger.exception("Synchronous ingestion failed")
+            raise HTTPException(
+                status_code=500, detail="An internal error occurred. Please try again or contact support."
+            ) from e
         finally:
             if os.path.exists(save_path):
                 os.remove(save_path)
 
     # 2. Production Asynchronous Ingestion (BackgroundTasks)
-    task_record = IngestionTask(
-        id=task_id,
-        tenant_id=tenant.tenant_id,
-        collection_name=raw_coll,
-        filename=original_name,
-        doc_title=doc_title or original_name,
-        category=category or "uncategorized",
-        status="pending",
-    )
-    db.add(task_record)
-    db.commit()
+    with SessionLocal() as db:
+        task_record = IngestionTask(
+            id=task_id,
+            tenant_id=tenant.tenant_id,
+            collection_name=raw_coll,
+            filename=original_name,
+            doc_title=doc_title or original_name,
+            category=category or "uncategorized",
+            status="pending",
+        )
+        db.add(task_record)
+        db.commit()
 
     background_tasks.add_task(
         run_background_ingest,
@@ -438,7 +470,7 @@ def upload_document(
     response.status_code = status.HTTP_202_ACCEPTED
     return {
         "task_id": task_id,
-        "status": "processing",
+        "status": "pending",
         "collection": raw_coll,
         "filename": original_name,
         "message": "File upload accepted. Ingestion running asynchronously in background.",
@@ -448,17 +480,17 @@ def upload_document(
 @app.get("/tasks/{task_id}", response_model=TaskStatusResponse, summary="Get status of an async ingestion task")
 def get_task_status(
     task_id: str,
-    tenant:  TenantContext = Depends(check_rate_limit),
-    db:      Session       = Depends(get_db),
+    tenant: TenantContext = Depends(check_rate_limit),
+    db: Session = Depends(get_db),
 ) -> TaskStatusResponse:
     """
     Poll the status of an asynchronous document ingestion task.
-    Includes in-process timeout staleness detection (> 5 minutes).
+    Includes atomic lease-based timeout staleness detection.
     """
+    mark_stale_tasks(db, tenant_id=tenant.tenant_id, task_id=task_id)
+
     task = (
-        db.query(IngestionTask)
-        .filter(IngestionTask.id == task_id, IngestionTask.tenant_id == tenant.tenant_id)
-        .first()
+        db.query(IngestionTask).filter(IngestionTask.id == task_id, IngestionTask.tenant_id == tenant.tenant_id).first()
     )
 
     if not task:
@@ -466,30 +498,6 @@ def get_task_status(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Ingestion task '{task_id}' not found.",
         )
-
-    # Heartbeat lease staleness check:
-    # 1. Pending tasks: stale if never picked up by worker after 300s (5 min)
-    # 2. Processing tasks: stale only if worker heartbeat has ceased for > 600s (10 min)
-    now_utc = datetime.now(timezone.utc)
-    if task.status == "pending":
-        created_utc = task.created_at if task.created_at.tzinfo else task.created_at.replace(tzinfo=timezone.utc)
-        if (now_utc - created_utc).total_seconds() > 300.0:
-            logger.warning("Task '%s' pending for > 300s without worker pickup; marking as stale", task_id)
-            task.status = "stale"
-            task.error_message = "Task timed out waiting for worker pickup."
-            task.completed_at = get_utc_now()
-            task.updated_at = get_utc_now()
-            db.commit()
-    elif task.status == "processing":
-        ref_time = task.updated_at or task.created_at
-        ref_utc = ref_time if ref_time.tzinfo else ref_time.replace(tzinfo=timezone.utc)
-        if (now_utc - ref_utc).total_seconds() > 600.0:
-            logger.warning("Task '%s' processing heartbeat ceased for > 600s; marking as stale", task_id)
-            task.status = "stale"
-            task.error_message = "Task timed out or was interrupted by a server restart."
-            task.completed_at = get_utc_now()
-            task.updated_at = get_utc_now()
-            db.commit()
 
     return TaskStatusResponse(
         task_id=task.id,
@@ -506,11 +514,13 @@ def get_task_status(
 
 @app.get("/tasks", summary="List recent ingestion tasks for authenticated tenant")
 def list_tasks(
-    limit:  int           = Query(20, ge=1, le=100),
+    limit: int = Query(20, ge=1, le=100),
     tenant: TenantContext = Depends(check_rate_limit),
-    db:     Session       = Depends(get_db),
+    db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     """List recent ingestion tasks for the calling tenant."""
+    mark_stale_tasks(db, tenant_id=tenant.tenant_id)
+
     tasks = (
         db.query(IngestionTask)
         .filter(IngestionTask.tenant_id == tenant.tenant_id)
@@ -518,26 +528,6 @@ def list_tasks(
         .limit(limit)
         .all()
     )
-
-    # Apply lease-based staleness check to returned tasks
-    now_utc = datetime.now(timezone.utc)
-    for task in tasks:
-        if task.status == "pending":
-            created_utc = task.created_at if task.created_at.tzinfo else task.created_at.replace(tzinfo=timezone.utc)
-            if (now_utc - created_utc).total_seconds() > 300.0:
-                task.status = "stale"
-                task.error_message = "Task timed out waiting for worker pickup."
-                task.completed_at = get_utc_now()
-                task.updated_at = get_utc_now()
-        elif task.status == "processing":
-            ref_time = task.updated_at or task.created_at
-            ref_utc = ref_time if ref_time.tzinfo else ref_time.replace(tzinfo=timezone.utc)
-            if (now_utc - ref_utc).total_seconds() > 600.0:
-                task.status = "stale"
-                task.error_message = "Task timed out or was interrupted by a server restart."
-                task.completed_at = get_utc_now()
-                task.updated_at = get_utc_now()
-    db.commit()
 
     return [
         {
