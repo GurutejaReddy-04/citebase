@@ -29,7 +29,7 @@ from main import app
 from models import ApiKey, DocumentRecord, QueryLog, Tenant
 
 # Mock generator so tests run independently of Gemini API quota
-main.generate_answer = lambda q, ctx: f"Mock Grounded Answer with {len(ctx)} sources for: {q}"
+main.generate_answer = lambda q, ctx: (f"Mock Grounded Answer with {len(ctx)} sources for: {q}", False)
 
 
 @pytest.fixture

@@ -1,19 +1,18 @@
 """Gemini API integration for answering queries based on retrieved context."""
 
 import logging
-import time
-
+import random
 import threading
-from typing import Optional
+import time
+from typing import Any
 
+from config import GEMINI_API_KEY, GEMINI_MODEL
 from google import genai
 from google.genai import types
 
-from config import GEMINI_API_KEY, GEMINI_MODEL
-
 logger = logging.getLogger(__name__)
 
-_client: Optional[genai.Client] = None
+_client: genai.Client | None = None
 _client_lock = threading.Lock()
 
 
@@ -25,6 +24,7 @@ def _get_client() -> genai.Client:
             if _client is None:
                 _client = genai.Client(api_key=GEMINI_API_KEY)
     return _client
+
 
 _SYSTEM_PROMPT = """You are CiteBase, an enterprise document intelligence engine. Your only job is to answer
 questions using the numbered context passages provided below. Rules you must follow:
@@ -39,16 +39,17 @@ questions using the numbered context passages provided below. Rules you must fol
 """
 
 
-def generate_answer(query: str, context: list[dict]) -> str:
+def generate_answer(query: str, context: list[dict[str, Any]]) -> tuple[str, bool]:
     """
     Build a prompt from retrieved chunks (documents or web) and call Gemini.
 
     Each chunk is numbered [1], [2], etc. so the model can cite cleanly with bracket numbers.
+    Returns (answer_text, is_degraded) where is_degraded is True on quota fallback.
     """
     if not context:
-        return "No relevant content was found in the sources for this question."
+        return "No relevant content was found in the sources for this question.", False
 
-    context_lines = []
+    context_lines: list[str] = []
     for idx, c in enumerate(context, 1):
         if c.get("source_type") == "web":
             header = f"[{idx}] (Web Source: {c.get('title') or c.get('doc_title') or 'Web'} | URL: {c.get('url', c.get('source', ''))})"
@@ -83,25 +84,32 @@ Answer:"""
                     http_options=types.HttpOptions(timeout=30000),
                 ),
             )
-            return response.text or ""
+            return (response.text or ""), False
 
         except Exception as e:
             last_error = e
             err_msg = str(e)
-            if ("503" in err_msg or "UNAVAILABLE" in err_msg or "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg) and attempt < max_retries:
-                backoff = attempt * 1.5
-                logger.warning("Gemini API transient error (%s). Retrying in %.1fs (attempt %d/%d)...", err_msg[:80], backoff, attempt, max_retries)
+            if (
+                "503" in err_msg or "UNAVAILABLE" in err_msg or "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg
+            ) and attempt < max_retries:
+                backoff = (attempt * 1.5) + random.uniform(0.0, 0.75)
+                logger.warning(
+                    "Gemini API transient error (%s). Retrying in %.1fs (attempt %d/%d)...",
+                    err_msg[:80],
+                    backoff,
+                    attempt,
+                    max_retries,
+                )
                 time.sleep(backoff)
                 continue
 
-            logger.exception("Gemini API generation call failed: %s", e)
+            logger.exception("Gemini API generation call failed")
             if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
                 logger.warning("Gemini quota exhausted. Returning grounded context fallback.")
                 if context:
                     top_chunk = context[0].get("content", "")
-                    return f"Grounded response: {top_chunk[:300]} [1]"
-                return "This information is not found in the provided sources."
+                    return f"Grounded response: {top_chunk[:300]} [1]", True
+                return "This information is not found in the provided sources.", True
             raise RuntimeError(f"Gemini LLM generation failed: {e}") from e
 
     raise RuntimeError(f"Gemini LLM generation failed after {max_retries} attempts: {last_error}") from last_error
-

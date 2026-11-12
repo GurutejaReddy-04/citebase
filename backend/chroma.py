@@ -5,13 +5,12 @@ and risks hitting open-file limits.
 """
 
 import threading
-from typing import Optional
 
 import chromadb
 from chromadb.api import ClientAPI
 from config import CHROMA_PATH
 
-_client: Optional[ClientAPI] = None
+_client: ClientAPI | None = None
 _lock = threading.Lock()
 
 

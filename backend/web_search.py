@@ -6,14 +6,14 @@ rather than letting the LLM invent facts.
 """
 
 import logging
-import requests
-from typing import Any, Optional
+from typing import Any
 
+import requests
 from config import (
     ENABLE_WEB_SEARCH,
-    WEB_SEARCH_PROVIDER,
     TAVILY_API_KEY,
     WEB_SEARCH_MAX_RESULTS,
+    WEB_SEARCH_PROVIDER,
 )
 
 logger = logging.getLogger(__name__)
@@ -23,6 +23,7 @@ def search_duckduckgo(query: str, max_results: int = WEB_SEARCH_MAX_RESULTS) -> 
     """Search DuckDuckGo using the ddgs library."""
     try:
         from ddgs import DDGS
+
         ddgs = DDGS()
         raw_results = list(ddgs.text(query, max_results=max_results))
 
@@ -33,23 +34,25 @@ def search_duckduckgo(query: str, max_results: int = WEB_SEARCH_MAX_RESULTS) -> 
             snippet = r.get("body", "").strip()
             if not snippet:
                 continue
-            results.append({
-                "title": title or "Web Source",
-                "url": url,
-                "content": snippet,
-                "source_type": "web",
-                "provider": "duckduckgo",
-                "doc_title": f"Web: {title}" if title else "Web Source",
-                "source": url,
-                "page": 1,
-                "section": "Web Search",
-                "breadcrumb": "Web Search",
-                "score": 0.0,
-                "rerank_score": None,  # Populated by cross-encoder when enabled
-            })
+            results.append(
+                {
+                    "title": title or "Web Source",
+                    "url": url,
+                    "content": snippet,
+                    "source_type": "web",
+                    "provider": "duckduckgo",
+                    "doc_title": f"Web: {title}" if title else "Web Source",
+                    "source": url,
+                    "page": 1,
+                    "section": "Web Search",
+                    "breadcrumb": "Web Search",
+                    "score": 0.0,
+                    "rerank_score": None,  # Populated by cross-encoder when enabled
+                }
+            )
         logger.info("DuckDuckGo search returned %d results for query: %s", len(results), query)
         return results
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — fail-open web search fallback
         logger.warning("DuckDuckGo search failed for query '%s': %s", query, e)
         return []
 
@@ -57,7 +60,7 @@ def search_duckduckgo(query: str, max_results: int = WEB_SEARCH_MAX_RESULTS) -> 
 def search_tavily(
     query: str,
     max_results: int = WEB_SEARCH_MAX_RESULTS,
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Search Tavily REST API.
@@ -79,7 +82,9 @@ def search_tavily(
         }
         resp = requests.post(url, json=payload, timeout=10)
         if resp.status_code != 200:
-            logger.warning("Tavily API returned status %d: %s. Falling back to DuckDuckGo.", resp.status_code, resp.text)
+            logger.warning(
+                "Tavily API returned status %d: %s. Falling back to DuckDuckGo.", resp.status_code, resp.text
+            )
             return search_duckduckgo(query, max_results=max_results)
 
         data = resp.json()
@@ -92,30 +97,32 @@ def search_tavily(
             content = r.get("content", "").strip()
             if not content:
                 continue
-            results.append({
-                "title": title or "Web Source",
-                "url": url_link,
-                "content": content,
-                "source_type": "web",
-                "provider": "tavily",
-                "doc_title": f"Web: {title}" if title else "Web Source",
-                "source": url_link,
-                "page": 1,
-                "section": "Web Search",
-                "breadcrumb": "Web Search",
-                "score": 0.0,
-                "rerank_score": round(float(r.get("score", 1.0)), 4),
-            })
+            results.append(
+                {
+                    "title": title or "Web Source",
+                    "url": url_link,
+                    "content": content,
+                    "source_type": "web",
+                    "provider": "tavily",
+                    "doc_title": f"Web: {title}" if title else "Web Source",
+                    "source": url_link,
+                    "page": 1,
+                    "section": "Web Search",
+                    "breadcrumb": "Web Search",
+                    "score": 0.0,
+                    "rerank_score": round(float(r.get("score", 1.0)), 4),
+                }
+            )
         logger.info("Tavily search returned %d results for query: %s", len(results), query)
         return results
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — fail-open fallback to DuckDuckGo on Tavily error
         logger.warning("Tavily search failed for query '%s': %s. Falling back to DuckDuckGo.", query, e)
         return search_duckduckgo(query, max_results=max_results)
 
 
 def search_web(
     query: str,
-    provider: Optional[str] = None,
+    provider: str | None = None,
     max_results: int = WEB_SEARCH_MAX_RESULTS,
 ) -> list[dict[str, Any]]:
     """

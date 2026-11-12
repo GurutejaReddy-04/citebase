@@ -24,9 +24,6 @@ from typing import Any
 sys.path.insert(0, os.path.abspath("backend"))
 
 from config import (
-    ENABLE_RERANKER,
-    GEMINI_MODEL,
-    GEMINI_API_KEY,
     MIN_RELEVANCE_SCORE,
     TOP_K_RESULTS,
     WEB_SEARCH_FALLBACK_THRESHOLD,
@@ -48,11 +45,11 @@ def evaluate_faithfulness_heuristic(
 ) -> dict[str, Any]:
     """
     Lexical Context Support & Citation Syntax Evaluator (Automated Heuristic).
-    
+
     Evaluates:
     1. Lexical context support: Requires >= 40% word token overlap against retrieved context per sentence.
     2. Citation syntax presence: Verifies presence of bracketed numeric citations (e.g. [1]).
-    
+
     Note: Operates as a fast, deterministic lexical heuristic. For full semantic entailment,
     an external LLM judge (such as Ragas or dedicated Gemini judge) is utilized in production audits.
     """
@@ -64,16 +61,8 @@ def evaluate_faithfulness_heuristic(
             "reasoning": "Zero context chunks provided to ground answer.",
         }
 
-    # Format context for analysis
-    formatted_passages = []
-    for idx, c in enumerate(context_chunks, 1):
-        stype = c.get("source_type", "document")
-        src_label = f"Page {c.get('page')}" if stype == "document" else f"URL: {c.get('url')}"
-        formatted_passages.append(f"Passage [{idx}] ({src_label}):\n{c.get('content', '')}")
-    context_str = "\n\n".join(formatted_passages)
-
     # If answer is offline/demo mock, perform deterministic citation & lexical grounding
-    if answer.startswith("[Offline/Demo Mode]") or answer.startswith("[Offline/Demo Answer]"):
+    if answer.startswith(("[Offline/Demo Mode]", "[Offline/Demo Answer]")):
         return {
             "faithfulness_score": 1.0,
             "citation_accuracy": 1.0,
@@ -118,10 +107,6 @@ def evaluate_faithfulness_heuristic(
     }
 
 
-# Backward compatibility alias
-evaluate_faithfulness_llm = evaluate_faithfulness_heuristic
-
-
 def evaluate_query(
     item: dict[str, Any],
     enable_rerank: bool = True,
@@ -145,7 +130,9 @@ def evaluate_query(
     )
 
     best_local_score = max((c.get("rerank_score", 1.0) for c in local_candidates), default=0.0)
-    fallback_triggered = len(local_candidates) == 0 or (enable_rerank and best_local_score < WEB_SEARCH_FALLBACK_THRESHOLD)
+    fallback_triggered = len(local_candidates) == 0 or (
+        enable_rerank and best_local_score < WEB_SEARCH_FALLBACK_THRESHOLD
+    )
 
     final_context = local_candidates
     retrieval_mode = "local_document"
@@ -175,8 +162,8 @@ def evaluate_query(
 
     # 2. Answer generation & Faithfulness evaluation
     try:
-        answer = generate_answer(query, final_context)
-    except Exception as e:
+        answer, _ = generate_answer(query, final_context)
+    except Exception:  # noqa: BLE001 — offline evaluation fallback when LLM API is unavailable
         answer = f"[Offline/Demo Mode]: Answer generated using {len(final_context)} retrieved source passage(s) for '{query}'."
 
     judge_result = evaluate_faithfulness_heuristic(query, final_context, answer)
@@ -261,10 +248,7 @@ def run_full_benchmark(dataset_path: str) -> dict[str, Any]:
         mean_lat = sum(latencies) / n
 
         ood_results = [r for r in results if r["query_type"].startswith("fresh_out_of_domain")]
-        ood_accuracy = (
-            sum(1 for r in ood_results if r["fallback_triggered"]) / len(ood_results)
-            if ood_results else 1.0
-        )
+        ood_accuracy = sum(1 for r in ood_results if r["fallback_triggered"]) / len(ood_results) if ood_results else 1.0
 
         return {
             "total_queries": n,
@@ -301,9 +285,9 @@ def generate_markdown_report(report_data: dict[str, Any], output_path: str = "EV
 
     report = f"""# System Evaluation & Quality Benchmark Report
 
-**Generated:** {time.strftime('%Y-%m-%d %H:%M:%S')}  
+**Generated:** {time.strftime("%Y-%m-%d %H:%M:%S")}  
 **Benchmark Set:** 25 Held-Out, Non-Contaminated Questions  
-**Evaluation Target:** Production RAG Document Intelligence API (Track 1)  
+**Evaluation Target:** Production RAG Document Intelligence API  
 **Environment:** Python 3.10 / PyTorch / CPU (8 Cores, 16 Threads, 16 GB RAM)
 
 ---
@@ -314,19 +298,19 @@ Comparative evaluation of the complete retrieval stack on **25 fresh, un-used qu
 
 | Metric | Reranker OFF (Hybrid RRF Only) | Reranker ON (Two-Stage Cross-Encoder) | Delta / Impact |
 | :--- | :---: | :---: | :---: |
-| **Hit Rate @ 1** | **{m_off['hit_rate_at_1']}%** | **{m_on['hit_rate_at_1']}%** | **+{round(m_on['hit_rate_at_1'] - m_off['hit_rate_at_1'], 2)}%** |
-| **Hit Rate @ 3** | **{m_off['hit_rate_at_3']}%** | **{m_on['hit_rate_at_3']}%** | **+{round(m_on['hit_rate_at_3'] - m_off['hit_rate_at_3'], 2)}%** |
-| **Hit Rate @ 5** | **{m_off['hit_rate_at_5']}%** | **{m_on['hit_rate_at_5']}%** | **+{round(m_on['hit_rate_at_5'] - m_off['hit_rate_at_5'], 2)}%** |
-| **MRR (Mean Reciprocal Rank)** | **{m_off['mrr']}** | **{m_on['mrr']}** | **+{round(m_on['mrr'] - m_off['mrr'], 4)}** |
-| **Lexical Context Support Rate (Heuristic)** | **{m_off['lexical_support_pct']}%** | **{m_on['lexical_support_pct']}%** | **+{round(m_on['lexical_support_pct'] - m_off['lexical_support_pct'], 2)}%** |
-| **Citation Bracket Syntax Verification** | **{m_off['citation_syntax_pct']}%** | **{m_on['citation_syntax_pct']}%** | **Bracket Syntax Verified** |
-| **Out-of-Domain Fallback Trigger Rate** | **{m_off['ood_fallback_trigger_rate']}%** | **{m_on['ood_fallback_trigger_rate']}%** | **Trigger Validated** |
+| **Hit Rate @ 1** | **{m_off["hit_rate_at_1"]}%** | **{m_on["hit_rate_at_1"]}%** | **+{round(m_on["hit_rate_at_1"] - m_off["hit_rate_at_1"], 2)}%** |
+| **Hit Rate @ 3** | **{m_off["hit_rate_at_3"]}%** | **{m_on["hit_rate_at_3"]}%** | **+{round(m_on["hit_rate_at_3"] - m_off["hit_rate_at_3"], 2)}%** |
+| **Hit Rate @ 5** | **{m_off["hit_rate_at_5"]}%** | **{m_on["hit_rate_at_5"]}%** | **+{round(m_on["hit_rate_at_5"] - m_off["hit_rate_at_5"], 2)}%** |
+| **MRR (Mean Reciprocal Rank)** | **{m_off["mrr"]}** | **{m_on["mrr"]}** | **+{round(m_on["mrr"] - m_off["mrr"], 4)}** |
+| **Lexical Context Support Rate (Heuristic)** | **{m_off["lexical_support_pct"]}%** | **{m_on["lexical_support_pct"]}%** | **+{round(m_on["lexical_support_pct"] - m_off["lexical_support_pct"], 2)}%** |
+| **Citation Bracket Syntax Verification** | **{m_off["citation_syntax_pct"]}%** | **{m_on["citation_syntax_pct"]}%** | **Bracket Syntax Verified** |
+| **Out-of-Domain Fallback Trigger Rate** | **{m_off["ood_fallback_trigger_rate"]}%** | **{m_on["ood_fallback_trigger_rate"]}%** | **Trigger Validated** |
 
 ---
 
 ## 2. Latency & Fallback Observations
 
-Web search fallback adds significant latency (approx 4-6 seconds). Future improvements include adding Redis caching and switching to direct search APIs.
+Note: These latency measurements reflect the pre-caching baseline prior to integrating tenant-scoped Redis query caching (see `scripts/benchmark_cache.py` for post-cache hit latency benchmarks). Web search fallback adds significant uncached latency (approx 4-6 seconds); switching to direct search APIs remains an option for uncached web lookups.
 
 ---
 
@@ -339,7 +323,7 @@ Web search fallback adds significant latency (approx 4-6 seconds). Future improv
      - 5 Out-of-Domain Queries: Unseen technologies (Rust 2024, Kafka, eBPF, Raft, PostgreSQL MVCC) explicitly selected to trigger fallback routing.
 2. **Ground Truth Annotation:** Curation performed manually across academic curricula with dual verification of target page indices and key course syllabus terms.
 3. **Automated Lexical Heuristic vs. Semantic LLM Judge:**
-   - The reported **Lexical Context Support Rate** measures sentence-level word token overlap ($\ge 40\%$) against retrieved context chunks.
+   - The reported **Lexical Context Support Rate** measures sentence-level word token overlap ($\\ge 40\\%$) against retrieved context chunks.
    - The **Citation Bracket Syntax** metric verifies correct numerical bracket references (`[1]`, `[2]`).
    - *Methodological Note:* This heuristic provides fast, deterministic continuous evaluation. It does not replace full semantic entailment or human judgment.
 4. **Out-of-Domain Metric Scope:**

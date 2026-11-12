@@ -6,15 +6,14 @@ ensuring technical acronyms aren't lost to semantic generalities.
 """
 
 import logging
-import threading
-from typing import Any, Optional
+from typing import Any
 
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import Chroma
-
-from config import EMBEDDING_MODEL, TOP_K_RESULTS, INITIAL_RETRIEVAL_K, ENABLE_RERANKER, MIN_RELEVANCE_SCORE
-from chroma import get_chroma_client
+import chromadb.errors
 from bm25 import search_bm25
+from chroma import get_chroma_client
+from config import ENABLE_RERANKER, INITIAL_RETRIEVAL_K, MIN_RELEVANCE_SCORE, TOP_K_RESULTS
+from embeddings import get_embeddings
+from langchain_community.vectorstores import Chroma
 from reranker import rerank_documents
 
 logger = logging.getLogger(__name__)
@@ -22,18 +21,39 @@ logger = logging.getLogger(__name__)
 # Standard RRF smoothing constant (TREC benchmark standard)
 RRF_K = 60
 
-_EMBEDDINGS_INSTANCE: Optional[HuggingFaceEmbeddings] = None
-_EMBEDDINGS_LOCK = threading.Lock()
+ALLOWED_FILTER_KEYS: frozenset[str] = frozenset(
+    {"source", "doc_title", "category", "page", "section", "upload_date", "chunk_id"}
+)
 
 
-def get_embeddings() -> HuggingFaceEmbeddings:
-    """Singleton getter for HuggingFaceEmbeddings model to avoid per-query model reloading."""
-    global _EMBEDDINGS_INSTANCE
-    if _EMBEDDINGS_INSTANCE is None:
-        with _EMBEDDINGS_LOCK:
-            if _EMBEDDINGS_INSTANCE is None:
-                _EMBEDDINGS_INSTANCE = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
-    return _EMBEDDINGS_INSTANCE
+def validate_and_normalize_chroma_filters(
+    filters: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """
+    Validate user-supplied metadata filters and normalize multi-key dicts for ChromaDB.
+
+    Rejects non-dict payloads, non-string keys, unknown keys (including tenant_id and
+    $-prefixed operators), and non-scalar values with ValueError.
+    Single-key filters remain flat; multi-key filters are wrapped in {"$and": [...]}.
+    """
+    if filters is None:
+        return None
+    if not isinstance(filters, dict):
+        raise ValueError("Filters must be a JSON object.")  # noqa: TRY004 — API route expects ValueError -> HTTP 400
+    if len(filters) == 0:
+        return None
+
+    for k, v in filters.items():
+        if not isinstance(k, str):
+            raise ValueError("Filter keys must be strings.")  # noqa: TRY004 — API route expects ValueError -> HTTP 400
+        if k.startswith("$") or k not in ALLOWED_FILTER_KEYS:
+            raise ValueError(f"Disallowed filter key: '{k}'.")
+        if not isinstance(v, (str, int, float, bool)):
+            raise ValueError(f"Filter value for '{k}' must be a scalar string, number, or boolean.")  # noqa: TRY004 — API route expects ValueError -> HTTP 400
+
+    if len(filters) == 1:
+        return dict(filters)
+    return {"$and": [{k: v} for k, v in filters.items()]}
 
 
 def reciprocal_rank_fusion(
@@ -117,24 +137,26 @@ def reciprocal_rank_fusion(
         normalized_sim = min(1.0, cand["rrf_score"] / max_possible_rrf)
         synthetic_distance = round(2.0 * (1.0 - normalized_sim), 4)
 
-        results.append({
-            "content":            cand["content"],
-            "page":               cand.get("page"),
-            "source":             cand.get("source"),
-            "doc_title":          cand.get("doc_title", cand.get("source")),
-            "category":           cand.get("category", "uncategorized"),
-            "upload_date":        cand.get("upload_date", ""),
-            "section":            cand.get("section", "General"),
-            "breadcrumb":         cand.get("breadcrumb", "General"),
-            "chunk_id":           cand.get("chunk_id", ""),
-            "score":              synthetic_distance,
-            "rrf_score":          round(cand["rrf_score"], 6),
-            "dense_rank":         cand.get("dense_rank"),
-            "dense_score":        cand.get("dense_score"),
-            "bm25_rank":          cand.get("bm25_rank"),
-            "bm25_score":         cand.get("bm25_score"),
-            "retrieval_channels": cand.get("retrieval_channels", []),
-        })
+        results.append(
+            {
+                "content": cand["content"],
+                "page": cand.get("page"),
+                "source": cand.get("source"),
+                "doc_title": cand.get("doc_title", cand.get("source")),
+                "category": cand.get("category", "uncategorized"),
+                "upload_date": cand.get("upload_date", ""),
+                "section": cand.get("section", "General"),
+                "breadcrumb": cand.get("breadcrumb", "General"),
+                "chunk_id": cand.get("chunk_id", ""),
+                "score": synthetic_distance,
+                "rrf_score": round(cand["rrf_score"], 6),
+                "dense_rank": cand.get("dense_rank"),
+                "dense_score": cand.get("dense_score"),
+                "bm25_rank": cand.get("bm25_rank"),
+                "bm25_score": cand.get("bm25_score"),
+                "retrieval_channels": cand.get("retrieval_channels", []),
+            }
+        )
 
     return results
 
@@ -143,7 +165,7 @@ def retrieve_context(
     query: str,
     collection_name: str | list[str],
     top_k: int = TOP_K_RESULTS,
-    filters: Optional[dict[str, Any]] = None,
+    filters: dict[str, Any] | None = None,
     enable_rerank: bool = ENABLE_RERANKER,
     min_relevance_score: float = MIN_RELEVANCE_SCORE,
 ) -> list[dict[str, Any]]:
@@ -152,6 +174,8 @@ def retrieve_context(
     across one or more collections, followed by optional Cross-Encoder reranking
     and minimum confidence threshold filtering.
     """
+    chroma_filter = validate_and_normalize_chroma_filters(filters)
+
     collections = [collection_name] if isinstance(collection_name, str) else list(collection_name)
     if not collections:
         return []
@@ -169,8 +193,24 @@ def retrieve_context(
         try:
             embeddings = get_embeddings()
             client = get_chroma_client()
-            existing_colls = {c.name for c in client.list_collections()}
-            if coll in existing_colls:
+            try:
+                client.get_collection(coll)
+            except Exception as exc:
+                not_found_err = getattr(chromadb.errors, "NotFoundError", None)
+                is_missing = (isinstance(not_found_err, type) and isinstance(exc, not_found_err)) or (
+                    isinstance(exc, ValueError)
+                    and ("does not exist" in str(exc).lower() or "not found" in str(exc).lower())
+                )
+                if is_missing:
+                    logger.info("Collection '%s' does not exist in ChromaDB; skipping dense search", coll)
+                else:
+                    logger.warning(
+                        "Failed to access ChromaDB collection '%s': %s",
+                        coll,
+                        exc,
+                        exc_info=True,
+                    )
+            else:
                 vectorstore = Chroma(
                     client=client,
                     collection_name=coll,
@@ -178,27 +218,27 @@ def retrieve_context(
                 )
 
                 search_kwargs: dict[str, Any] = {"k": candidate_pool_size}
-                if filters and isinstance(filters, dict) and len(filters) > 0:
-                    search_kwargs["filter"] = filters
+                if chroma_filter is not None:
+                    search_kwargs["filter"] = chroma_filter
 
                 chroma_res = vectorstore.similarity_search_with_score(query, **search_kwargs)
                 for doc, dist in chroma_res:
-                    dense_results.append({
-                        "content":         doc.page_content,
-                        "page":            doc.metadata.get("page"),
-                        "source":          doc.metadata.get("source"),
-                        "doc_title":       doc.metadata.get("doc_title", doc.metadata.get("source")),
-                        "category":        doc.metadata.get("category", "uncategorized"),
-                        "upload_date":     doc.metadata.get("upload_date", ""),
-                        "section":         doc.metadata.get("section", "General"),
-                        "breadcrumb":      doc.metadata.get("breadcrumb", "General"),
-                        "chunk_id":        doc.metadata.get("chunk_id", ""),
-                        "collection_name": coll,
-                        "score":           round(dist, 4),  # Cosine distance
-                    })
+                    dense_results.append(
+                        {
+                            "content": doc.page_content,
+                            "page": doc.metadata.get("page"),
+                            "source": doc.metadata.get("source"),
+                            "doc_title": doc.metadata.get("doc_title", doc.metadata.get("source")),
+                            "category": doc.metadata.get("category", "uncategorized"),
+                            "upload_date": doc.metadata.get("upload_date", ""),
+                            "section": doc.metadata.get("section", "General"),
+                            "breadcrumb": doc.metadata.get("breadcrumb", "General"),
+                            "chunk_id": doc.metadata.get("chunk_id", ""),
+                            "collection_name": coll,
+                            "score": round(dist, 4),  # Cosine distance
+                        }
+                    )
                 logger.info("Dense search returned %d candidates from '%s'", len(dense_results), coll)
-            else:
-                logger.info("Collection '%s' does not exist in ChromaDB; skipping dense search", coll)
         except Exception:
             logger.warning("Dense search failed for collection '%s'", coll, exc_info=True)
 

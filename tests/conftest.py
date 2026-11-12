@@ -146,7 +146,7 @@ def seed_test_collections(setup_test_database):
 @pytest.fixture(scope="session", autouse=True)
 def mock_gemini_generator():
     """Mock generator to keep API tests fast, deterministic, and free of external API quota."""
-    main.generate_answer = lambda q, ctx: f"Mock Grounded Answer with {len(ctx)} sources for: {q}"
+    main.generate_answer = lambda q, ctx: (f"Mock Grounded Answer with {len(ctx)} sources for: {q}", False)
 
 
 @pytest.fixture(autouse=True)

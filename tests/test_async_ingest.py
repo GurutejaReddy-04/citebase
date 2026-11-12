@@ -32,7 +32,7 @@ from main import app
 from models import ApiKey, IngestionTask, Tenant, generate_uuid
 
 # Mock generator so tests run independently of Gemini API quota
-main.generate_answer = lambda q, ctx: f"Mock Grounded Answer with {len(ctx)} sources for: {q}"
+main.generate_answer = lambda q, ctx: (f"Mock Grounded Answer with {len(ctx)} sources for: {q}", False)
 
 
 def make_test_pdf(text: str = "Async Ingestion Specification Document") -> bytes:

@@ -754,7 +754,7 @@ def query_document(
                 logger.warning("Web search returned no results; proceeding with local context")
 
         # 4. Generate synthesized cited answer
-        answer = generate_answer(request.question, final_context)
+        answer, _is_degraded = generate_answer(request.question, final_context)
         latency_ms = (time.perf_counter() - t_start) * 1000.0
 
         # 5. Record Query Audit Log

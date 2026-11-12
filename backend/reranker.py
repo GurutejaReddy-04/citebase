@@ -5,19 +5,18 @@ Evaluates query-document pairs with full bidirectional cross-attention, capturin
 semantic relevance that bi-encoder cosine similarity misses.
 """
 
-import math
-import time
 import logging
+import math
 import threading
-from typing import Any, Optional
-
-from sentence_transformers import CrossEncoder
+import time
+from typing import Any
 
 from config import RERANKER_MODEL, RERANKER_TOP_K
+from sentence_transformers import CrossEncoder
 
 logger = logging.getLogger(__name__)
 
-_RERANKER_INSTANCE: Optional[CrossEncoder] = None
+_RERANKER_INSTANCE: CrossEncoder | None = None
 _RERANKER_LOCK = threading.Lock()
 
 
@@ -71,13 +70,15 @@ def rerank_documents(
         logit = float(raw_score)
         norm_score = round(sigmoid(logit), 4)
 
-        scored_docs.append({
-            **doc,
-            "rerank_logit": round(logit, 4),
-            "rerank_score": norm_score,
-            "pre_rerank_rank": idx + 1,
-            "rerank_latency_ms": latency_ms,
-        })
+        scored_docs.append(
+            {
+                **doc,
+                "rerank_logit": round(logit, 4),
+                "rerank_score": norm_score,
+                "pre_rerank_rank": idx + 1,
+                "rerank_latency_ms": latency_ms,
+            }
+        )
 
     scored_docs.sort(key=lambda x: x["rerank_logit"], reverse=True)
 

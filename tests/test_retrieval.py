@@ -4,7 +4,7 @@ Tests fusion logic, deduplication, score normalization, and channel attribution 
 """
 
 import pytest
-from retriever import reciprocal_rank_fusion, RRF_K
+from retriever import RRF_K, reciprocal_rank_fusion
 
 
 def test_rrf_with_dense_and_sparse():
@@ -39,7 +39,13 @@ def test_rrf_deduplication_and_channel_attribution():
     ]
     sparse_results = [
         {"chunk_id": shared_chunk_id, "content": "Shared content", "source": "guide.pdf", "page": 1, "bm25_score": 8.0},
-        {"chunk_id": "sparse_only", "content": "Sparse only content", "source": "guide.pdf", "page": 3, "bm25_score": 4.0},
+        {
+            "chunk_id": "sparse_only",
+            "content": "Sparse only content",
+            "source": "guide.pdf",
+            "page": 3,
+            "bm25_score": 4.0,
+        },
     ]
 
     fused = reciprocal_rank_fusion(dense_results, sparse_results, top_k=5)
