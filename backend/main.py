@@ -4,7 +4,7 @@ FastAPI entry point for CiteBase — Multi-Tenant Production RAG-as-a-Service AP
 Features:
 - Cryptographic API Key Authentication (256-bit entropy)
 - Complete Multi-Tenant Collection Isolation (ChromaDB + BM25)
-- Per-Key Rate Limiting via Redis atomic TTL counters (429 with Retry-After)
+- Per-Key Rate Limiting via Redis ZSET sliding-window rate limiting (429 with Retry-After)
 - Structure-Aware Hybrid Retrieval + Cross-Encoder Reranking
 - Real-Time Web Search Fallback and Unified Blending
 - Relational Audit Logging (Postgres / SQLite)
@@ -24,8 +24,39 @@ import logging
 import os
 import re
 import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
-from typing import Any, AsyncGenerator, Optional
+from typing import Any
+
+from auth import (
+    TenantContext,
+    bootstrap_default_tenant,
+    bootstrap_dev_tenant,
+    generate_api_key,
+)
+from bm25 import delete_bm25_index
+from cache import (
+    get_cached_response,
+    get_redis_client,
+    invalidate_tenant_cache,
+    read_tenant_cache_version_strict,
+    set_cached_response,
+)
+from chroma import get_chroma_client
+from config import (
+    ALLOWED_ORIGINS,
+    AUTH_ENABLED,
+    ENABLE_RERANKER,
+    ENABLE_WEB_SEARCH,
+    ENV,
+    MIN_RELEVANCE_SCORE,
+    TOP_K_RESULTS,
+    UPLOAD_DIR,
+    WEB_SEARCH_FALLBACK_THRESHOLD,
+    WEB_SEARCH_PROVIDER,
+)
+from database import SessionLocal, get_db, init_db
+from exceptions import CollectionNotFoundError, IngestionError, TenantNotFoundError
 from fastapi import (
     BackgroundTasks,
     Depends,
@@ -41,54 +72,9 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import text
-from sqlalchemy.orm import Session
-from werkzeug.utils import secure_filename
-
-from auth import (
-    TenantContext,
-    bootstrap_default_tenant,
-    bootstrap_dev_tenant,
-    generate_api_key,
-)
-from cache import (
-    get_cached_response,
-    get_redis_client,
-    invalidate_tenant_cache,
-    read_tenant_cache_version_strict,
-    set_cached_response,
-)
-from config import (
-    ALLOWED_ORIGINS,
-    AUTH_ENABLED,
-    ENABLE_RERANKER,
-    ENABLE_WEB_SEARCH,
-    ENV,
-    MIN_RELEVANCE_SCORE,
-    TOP_K_RESULTS,
-    UPLOAD_DIR,
-    WEB_SEARCH_FALLBACK_THRESHOLD,
-    WEB_SEARCH_PROVIDER,
-)
-from database import SessionLocal, get_db, init_db
-from exceptions import CollectionNotFoundError, IngestionError, TenantNotFoundError
-from chroma import get_chroma_client
 from generator import generate_answer
 from ingest import ingest_pdf
 from models import ApiKey, DocumentRecord, IngestionTask, QueryLog, generate_uuid
-from rate_limiter import check_rate_limit
-from redis_client import is_redis_fallback
-from reranker import rerank_documents
-from retriever import retrieve_context
-from tasks import (
-    mark_stale_tasks,
-    record_ingested_document,
-    run_background_ingest,
-    sweep_orphaned_tasks_on_startup,
-)
-from web_search import search_web
-from bm25 import delete_bm25_index
 from ownership import (
     ResourceOwnership,
     discover_tenant_collections,
@@ -98,6 +84,21 @@ from ownership import (
     resolve_display_collection_name,
     resolve_owned_collection,
 )
+from pydantic import BaseModel, Field
+from rate_limiter import check_rate_limit
+from redis_client import is_redis_fallback
+from reranker import rerank_documents
+from retriever import retrieve_context, validate_and_normalize_chroma_filters
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+from tasks import (
+    mark_stale_tasks,
+    record_ingested_document,
+    run_background_ingest,
+    sweep_orphaned_tasks_on_startup,
+)
+from web_search import search_web
+from werkzeug.utils import secure_filename
 
 # --- logging ---
 logging.basicConfig(
@@ -123,6 +124,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
     # Graceful shutdown: Dispose database connection pool
     from database import engine
+
     engine.dispose()
     logger.info("Database connection pool disposed.")
     logger.info("CiteBase application shutting down. Releasing database connections and resources.")
@@ -176,7 +178,7 @@ async def add_process_time_header(request: Request, call_next: Any) -> Response:
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # Canonical ChromaDB collection naming regex (lowercase alphanumeric, hyphen, underscore, 3-45 chars)
-_COLLECTION_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{1,43}[a-z0-9]$')
+_COLLECTION_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,43}[a-z0-9]$")
 
 
 def _validate_collection_name(name: str) -> None:
@@ -194,44 +196,45 @@ def _validate_collection_name(name: str) -> None:
 # --- schemas ---
 class QueryRequest(BaseModel):
     """Query request payload."""
-    question:             str = Field(..., min_length=1, max_length=2000)
-    collection_name:      Optional[str] = None
-    collection_names:     Optional[list[str]] = None
-    filters:              Optional[dict[str, Any]] = None
-    enable_rerank:        Optional[bool] = None
-    enable_web_fallback:  Optional[bool] = None
-    web_provider:         Optional[str] = None
+
+    question: str = Field(..., min_length=1, max_length=2000)
+    collection_name: str | None = None
+    collection_names: list[str] | None = None
+    filters: dict[str, Any] | None = None
+    enable_rerank: bool | None = None
+    enable_web_fallback: bool | None = None
+    web_provider: str | None = None
 
 
 class SourceReference(BaseModel):
-    page:               int = 1
-    source:             str
-    score:              float
-    source_type:        str = "document"  # "document" or "web"
-    url:                Optional[str] = None
-    provider:           Optional[str] = None
-    collection_name:    Optional[str] = None
-    section:            Optional[str] = "General"
-    breadcrumb:         Optional[str] = "General"
-    doc_title:          Optional[str] = None
-    category:           Optional[str] = "uncategorized"
-    upload_date:        Optional[str] = None
-    chunk_id:           Optional[str] = None
-    rerank_score:       Optional[float] = None
-    retrieval_channels: Optional[list[str]] = None
+    page: int = 1
+    source: str
+    score: float
+    source_type: str = "document"  # "document" or "web"
+    url: str | None = None
+    provider: str | None = None
+    collection_name: str | None = None
+    section: str | None = "General"
+    breadcrumb: str | None = "General"
+    doc_title: str | None = None
+    category: str | None = "uncategorized"
+    upload_date: str | None = None
+    chunk_id: str | None = None
+    rerank_score: float | None = None
+    retrieval_channels: list[str] | None = None
 
 
 class QueryResponse(BaseModel):
-    answer:              str
-    retrieval_mode:      str = "local_document"  # "local_document", "web_fallback", "blended", "cached"
-    fallback_triggered:  bool = False
-    sources:             list[SourceReference]
-    cached:              bool = False
+    answer: str
+    retrieval_mode: str = "local_document"  # "local_document", "web_fallback", "blended", "cached"
+    fallback_triggered: bool = False
+    sources: list[SourceReference]
+    cached: bool = False
 
 
 class CreateApiKeyRequest(BaseModel):
-    name:           Optional[str] = Field(default="API Key", min_length=1, max_length=128)
-    rate_limit_rpm: Optional[int] = Field(
+    name: str | None = Field(default="API Key", min_length=1, max_length=128)
+    rate_limit_rpm: int | None = Field(
         default=60,
         ge=1,
         le=10000,
@@ -240,26 +243,27 @@ class CreateApiKeyRequest(BaseModel):
 
 
 class ApiKeyResponse(BaseModel):
-    id:             str
-    key_prefix:     str
-    name:           str
+    id: str
+    key_prefix: str
+    name: str
     rate_limit_rpm: int
-    raw_key:        Optional[str] = None  # Only returned once on creation
+    raw_key: str | None = None  # Only returned once on creation
 
 
 class TaskStatusResponse(BaseModel):
-    task_id:        str
-    status:         str  # pending, processing, completed, failed, stale
-    collection:     str
-    filename:       str
-    total_chunks:   int
-    error_message:  Optional[str] = None
-    created_at:     str
-    updated_at:     Optional[str] = None
-    completed_at:   Optional[str] = None
+    task_id: str
+    status: str  # pending, processing, completed, failed, stale
+    collection: str
+    filename: str
+    total_chunks: int
+    error_message: str | None = None
+    created_at: str
+    updated_at: str | None = None
+    completed_at: str | None = None
 
 
 # --- routes ---
+
 
 @app.post("/upload", summary="Upload PDF for asynchronous ingestion (or sync in dev)")
 def upload_document(
@@ -594,11 +598,14 @@ def _compute_candidate_confidence(cand: dict[str, Any], rerank_enabled: bool) ->
     return 0.0
 
 
-@app.post("/query", response_model=QueryResponse, summary="Query tenant collections with hybrid retrieval, reranking, and web fallback")
+@app.post(
+    "/query",
+    response_model=QueryResponse,
+    summary="Query tenant collections with hybrid retrieval, reranking, and web fallback",
+)
 def query_document(
     request: QueryRequest,
-    tenant:  TenantContext = Depends(check_rate_limit),
-    db:      Session       = Depends(get_db),
+    tenant: TenantContext = Depends(check_rate_limit),
 ) -> QueryResponse:
     """
     Query documents within the authenticated tenant's isolated collections.
@@ -622,11 +629,18 @@ def query_document(
     for coll in target_collections:
         _validate_collection_name(coll)
 
+    try:
+        validate_and_normalize_chroma_filters(request.filters)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
     t_start = time.perf_counter()
 
     try:
         rerank_flag = request.enable_rerank if request.enable_rerank is not None else ENABLE_RERANKER
-        web_fallback_flag = request.enable_web_fallback if request.enable_web_fallback is not None else ENABLE_WEB_SEARCH
+        web_fallback_flag = (
+            request.enable_web_fallback if request.enable_web_fallback is not None else ENABLE_WEB_SEARCH
+        )
         effective_web_provider = (request.web_provider or WEB_SEARCH_PROVIDER).strip().lower()
         cache_ver = read_tenant_cache_version_strict(tenant.tenant_id)
 
@@ -647,17 +661,18 @@ def query_document(
         )
         if cached_result:
             latency_ms = (time.perf_counter() - t_start) * 1000.0
-            query_log = QueryLog(
-                tenant_id=tenant.tenant_id,
-                api_key_id=tenant.api_key_id,
-                question=request.question,
-                retrieval_mode="cached",
-                fallback_triggered=cached_result.get("fallback_triggered", False),
-                sources_count=len(cached_result.get("sources", [])),
-                latency_ms=round(latency_ms, 2),
-            )
-            db.add(query_log)
-            db.commit()
+            with SessionLocal() as db:
+                query_log = QueryLog(
+                    tenant_id=tenant.tenant_id,
+                    api_key_id=tenant.api_key_id,
+                    question=request.question,
+                    retrieval_mode="cached",
+                    fallback_triggered=cached_result.get("fallback_triggered", False),
+                    sources_count=len(cached_result.get("sources", [])),
+                    latency_ms=round(latency_ms, 2),
+                )
+                db.add(query_log)
+                db.commit()
 
             return QueryResponse(
                 answer=cached_result["answer"],
@@ -668,32 +683,29 @@ def query_document(
             )
 
         # 1. Resolve scoped internal collection names for the tenant
-        # Strict isolation: tenants only access their own collections.
-        # Collections owned by another tenant (checked via ChromaDB metadata or relational documents)
-        # cannot be accessed even if an engineered or colliding namespace is targeted.
-        # 1. Resolve scoped internal collection names for the tenant
         # Unified Fail-Closed Resolver: only collections positively OWNED by the tenant are queried.
         chroma_client = get_chroma_client()
         existing_colls = {c.name: c for c in chroma_client.list_collections()}
 
         scoped_collections = []
-        for coll_target in target_collections:
-            phys, ownership = resolve_owned_collection(
-                logical_name=coll_target,
-                tenant=tenant,
-                db=db,
-                chroma_client=chroma_client,
-                existing_colls=existing_colls,
-            )
-            if ownership == ResourceOwnership.OWNED and phys:
-                scoped_collections.append(phys)
-            else:
-                logger.info(
-                    "Collection '%s' not accessible to tenant '%s' (ownership: %s)",
-                    coll_target,
-                    tenant.tenant_name,
-                    ownership,
+        with SessionLocal() as db:
+            for coll_target in target_collections:
+                phys, ownership = resolve_owned_collection(
+                    logical_name=coll_target,
+                    tenant=tenant,
+                    db=db,
+                    chroma_client=chroma_client,
+                    existing_colls=existing_colls,
                 )
+                if ownership == ResourceOwnership.OWNED and phys:
+                    scoped_collections.append(phys)
+                else:
+                    logger.info(
+                        "Collection '%s' not accessible to tenant '%s' (ownership: %s)",
+                        coll_target,
+                        tenant.tenant_name,
+                        ownership,
+                    )
 
         # 2. Local Retrieval across tenant-scoped collections
         local_context = retrieve_context(
@@ -709,7 +721,9 @@ def query_document(
             default=0.0,
         )
         low_relevance = best_local_confidence < WEB_SEARCH_FALLBACK_THRESHOLD
-        score_summary = f"best local confidence: {best_local_confidence:.4f} < threshold {WEB_SEARCH_FALLBACK_THRESHOLD:.4f}"
+        score_summary = (
+            f"best local confidence: {best_local_confidence:.4f} < threshold {WEB_SEARCH_FALLBACK_THRESHOLD:.4f}"
+        )
 
         trigger_fallback = web_fallback_flag and (len(local_context) == 0 or low_relevance)
 
@@ -754,21 +768,22 @@ def query_document(
                 logger.warning("Web search returned no results; proceeding with local context")
 
         # 4. Generate synthesized cited answer
-        answer, _is_degraded = generate_answer(request.question, final_context)
+        answer, is_degraded = generate_answer(request.question, final_context)
         latency_ms = (time.perf_counter() - t_start) * 1000.0
 
         # 5. Record Query Audit Log
-        query_log = QueryLog(
-            tenant_id=tenant.tenant_id,
-            api_key_id=tenant.api_key_id,
-            question=request.question,
-            retrieval_mode=retrieval_mode,
-            fallback_triggered=fallback_triggered,
-            sources_count=len(final_context),
-            latency_ms=round(latency_ms, 2),
-        )
-        db.add(query_log)
-        db.commit()
+        with SessionLocal() as db:
+            query_log = QueryLog(
+                tenant_id=tenant.tenant_id,
+                api_key_id=tenant.api_key_id,
+                question=request.question,
+                retrieval_mode=retrieval_mode,
+                fallback_triggered=fallback_triggered,
+                sources_count=len(final_context),
+                latency_ms=round(latency_ms, 2),
+            )
+            db.add(query_log)
+            db.commit()
 
         # Clean collection names on response (strip tenant_id prefix)
         scoped_to_target: dict[str, str] = {}
@@ -803,8 +818,8 @@ def query_document(
                 )
             )
 
-        # 6. Store in Redis Cache (skip when cache version unavailable)
-        if cache_ver is not None:
+        # 6. Store in Redis Cache (skip when cache version unavailable, degraded 429 fallbacks, and empty web fallbacks)
+        if cache_ver is not None and not is_degraded and not (trigger_fallback and not fallback_triggered):
             cache_payload = {
                 "answer": answer,
                 "retrieval_mode": retrieval_mode,
@@ -832,8 +847,10 @@ def query_document(
         )
 
     except Exception as e:
-        logger.exception("Query execution failed for tenant '%s': %s", tenant.tenant_name, e)
-        raise HTTPException(status_code=500, detail="An internal error occurred. Please try again or contact support.") from e
+        logger.exception("Query execution failed for tenant '%s'", tenant.tenant_name)
+        raise HTTPException(
+            status_code=500, detail="An internal error occurred. Please try again or contact support."
+        ) from e
 
 
 @app.get("/collections", summary="List collections owned by the authenticated tenant")
@@ -844,7 +861,6 @@ def list_collections(
     try:
         client = get_chroma_client()
         existing_colls = {c.name: c for c in client.list_collections()}
-
         with SessionLocal() as db:
             collections = discover_tenant_collections(tenant, db, client, existing_colls)
         return {"collections": collections, "tenant": tenant.tenant_name}
@@ -1082,9 +1098,9 @@ def require_admin(tenant: TenantContext = Depends(check_rate_limit)) -> TenantCo
 
 @app.post("/admin/api-keys", response_model=ApiKeyResponse, summary="Create new API key for tenant")
 def create_api_key(
-    req:    CreateApiKeyRequest,
+    req: CreateApiKeyRequest,
     tenant: TenantContext = Depends(require_admin),
-    db:     Session       = Depends(get_db),
+    db: Session = Depends(get_db),
 ) -> ApiKeyResponse:
     """Generate a new high-entropy 256-bit API key for the calling tenant."""
     rpm = req.rate_limit_rpm if req.rate_limit_rpm is not None else 60
@@ -1119,14 +1135,10 @@ def create_api_key(
 @app.get("/admin/api-keys", summary="List active API keys for tenant")
 def list_api_keys(
     tenant: TenantContext = Depends(require_admin),
-    db:     Session       = Depends(get_db),
+    db: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
     """List metadata of all active API keys for the current tenant."""
-    keys = (
-        db.query(ApiKey)
-        .filter(ApiKey.tenant_id == tenant.tenant_id, ApiKey.is_active.is_(True))
-        .all()
-    )
+    keys = db.query(ApiKey).filter(ApiKey.tenant_id == tenant.tenant_id, ApiKey.is_active.is_(True)).all()
     return [
         {
             "id": k.id,
@@ -1184,5 +1196,5 @@ if not os.path.exists(_frontend_dir):
 
 if os.path.exists(_frontend_dir):
     from fastapi.staticfiles import StaticFiles
-    app.mount("/", StaticFiles(directory=_frontend_dir, html=True), name="frontend")
 
+    app.mount("/", StaticFiles(directory=_frontend_dir, html=True), name="frontend")
