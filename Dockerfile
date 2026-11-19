@@ -1,8 +1,26 @@
 # CiteBase — Production RAG-as-a-Service API
 # Multi-Tenant Document Intelligence Engine
-# Python 3.10 slim base image for optimal footprint and security
+# 2-stage Python 3.10 slim build for minimal runtime footprint and security
 
-FROM python:3.10-slim
+# ------------------------------------------------------------------------------
+# Stage 1: Builder (compiles native wheels into /install)
+# ------------------------------------------------------------------------------
+FROM python:3.10-slim AS builder
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+# ------------------------------------------------------------------------------
+# Stage 2: Runtime (lean non-root image without build toolchain)
+# ------------------------------------------------------------------------------
+FROM python:3.10-slim AS runtime
 
 LABEL org.opencontainers.image.title="CiteBase" \
       org.opencontainers.image.description="Production RAG-as-a-Service — Multi-Tenant Document Intelligence API" \
@@ -18,23 +36,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system build + runtime dependencies, build wheels, then remove build tools
+# Install runtime-only system libraries (no compiler toolchain)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
     curl \
-    libpq-dev \
+    libpq5 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Copy pre-built Python packages from builder stage
+COPY --from=builder /install /usr/local
 
-# Remove build toolchain (not needed at runtime) to shrink image
-RUN apt-get purge -y --auto-remove build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create non-root application user
-RUN useradd --create-home --shell /bin/bash appuser
+# Create non-root application group and user with explicit UID/GID 10001
+RUN groupadd -g 10001 appuser && \
+    useradd --create-home --shell /bin/bash -u 10001 -g 10001 appuser
 
 # Create application data directories with correct ownership
 RUN mkdir -p /app/chroma_db \
