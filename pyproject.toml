@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "citebase"
 version = "2.0.0"
-description = "Production RAG-as-a-Service — Multi-Tenant Document Intelligence API"
+description = "Production RAG-as-a-Service â€” Multi-Tenant Document Intelligence API"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -42,4 +42,27 @@ python_functions = ["test_*"]
 python_version = "3.10"
 ignore_missing_imports = true
 plugins = ["sqlalchemy.ext.mypy.plugin"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = [
+    ".venv",
+    "chroma_db",
+    "data",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "BLE", "SIM", "TRY004", "RUF"]
+# Justified pre-existing exclusions:
+# - B905: zip() without strict= in reranker.py where lengths match CrossEncoder output
+# - RUF001: intentional en-dash character inside _DATE_RANGE_REGEX in ingest.py
+# - SIM300: false-positive Yoda check on config.BM25_PATH == os.getenv(...) in test
+# - UP015: explicit "r" mode in existing file opens
+ignore = ["B905", "RUF001", "SIM300", "UP015"]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/main.py" = ["B008"]
+"backend/auth.py" = ["B008"]
+"backend/rate_limiter.py" = ["B008"]
 

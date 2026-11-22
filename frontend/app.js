@@ -1,7 +1,7 @@
 /**
  * CiteBase Frontend Application Logic.
  * Communicates with FastAPI backend at API_BASE.
- * Fully compatible with Track 2 features:
+ * Key capabilities:
  * - X-API-Key cryptographic authentication & tenant isolation
  * - Asynchronous background ingestion with polling via GET /tasks/{task_id}
  * - Multi-collection querying with Cross-Encoder & Web Search toggles

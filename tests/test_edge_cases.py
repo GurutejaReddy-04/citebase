@@ -1,10 +1,11 @@
 """
-Unit tests for Edge Cases and Exception Handling (EDGE-001 through EDGE-014).
+Unit tests for Edge Cases and Exception Handling.
 """
 
 import json
 import os
 import sys
+
 import pytest
 from fastapi import HTTPException
 
@@ -15,10 +16,10 @@ import generator
 import main
 from auth import TenantContext
 from bm25 import (
+    _get_index_file_path,
     build_and_save_bm25_index,
     delete_bm25_index,
     load_bm25_index,
-    _get_index_file_path,
 )
 from cache import (
     build_cache_key,
@@ -29,11 +30,11 @@ from cache import (
     read_tenant_cache_version_strict,
     set_cached_response,
 )
-from rate_limiter import check_rate_limit, _memory_counters, _memory_lock
+from rate_limiter import _memory_counters, _memory_lock, check_rate_limit
 
 
 def test_question_length_limit(client):
-    """EDGE-005: Verify questions exceeding 2000 characters return HTTP 422."""
+    """Verify questions exceeding 2000 characters return HTTP 422."""
     long_question = "A" * 2001
     response = client.post(
         "/query",
@@ -45,7 +46,7 @@ def test_question_length_limit(client):
 
 
 def test_upload_missing_filename(client):
-    """EDGE-007: Verify file upload with missing/non-pdf filename returns HTTP 400 without AttributeError."""
+    """Verify file upload with missing/non-pdf filename returns HTTP 400 without AttributeError."""
     # 1. Via HTTP client with non-pdf filename
     response = client.post(
         "/upload",
@@ -57,7 +58,9 @@ def test_upload_missing_filename(client):
 
     # 2. Directly invoke handler with file.filename = None to ensure no AttributeError crash
     from unittest.mock import MagicMock
+
     from fastapi import BackgroundTasks, Response
+
     mock_file = MagicMock()
     mock_file.filename = None
     mock_tenant = MagicMock()
@@ -95,7 +98,7 @@ def test_health_chromadb_field(client):
 
 
 def test_rate_limiter_fallback(monkeypatch):
-    """EDGE-014: Verify rate limiter falls back to in-memory dict when Redis fails."""
+    """Verify rate limiter falls back to in-memory dict when Redis fails."""
     # Create isolated tenant with tight limit of 2 requests per minute
     tenant = TenantContext(
         tenant_id="fallback_tenant_id",
@@ -172,7 +175,7 @@ def test_cache_invalidation_scan(monkeypatch):
 
 
 def test_bm25_atomic_write_and_schema():
-    """EDGE-001, EDGE-009: Verify BM25 index is serialized via JSON with atomic writes and schema."""
+    """Verify BM25 index is serialized via JSON with atomic writes and schema."""
     coll_name = "test_atomic_json_coll"
     chunks = ["Python asynchronous concurrency", "FastAPI web framework with Pydantic"]
     metadatas = [
@@ -210,7 +213,7 @@ def test_bm25_atomic_write_and_schema():
 
 
 def test_gemini_lazy_client(monkeypatch):
-    """EDGE-010: Verify Gemini client is lazily loaded via _get_client()."""
+    """Verify Gemini client is lazily loaded via _get_client()."""
     # Reset singleton
     generator._client = None
 
@@ -223,7 +226,7 @@ def test_gemini_lazy_client(monkeypatch):
 
 
 def test_upload_file_size_limit(client, monkeypatch):
-    """EDGE-004: Verify uploads exceeding MAX_UPLOAD_BYTES return HTTP 413."""
+    """Verify uploads exceeding MAX_UPLOAD_BYTES return HTTP 413."""
     monkeypatch.setenv("MAX_UPLOAD_BYTES", "100")
 
     # 500 bytes payload exceeds 100 bytes limit
@@ -238,7 +241,7 @@ def test_upload_file_size_limit(client, monkeypatch):
 
 
 def test_upload_path_traversal_sanitization(client):
-    """EDGE-002: Verify filename traversal sequences are sanitized."""
+    """Verify filename traversal sequences are sanitized."""
     pdf_bytes = b"%PDF-1.4 normal content"
     response = client.post(
         "/upload",
@@ -254,8 +257,9 @@ def test_upload_path_traversal_sanitization(client):
 
 def test_database_migration_failure_raises_runtime_error(monkeypatch):
     """Verify that a database schema migration failure raises RuntimeError rather than silently passing."""
-    import database
     from unittest.mock import MagicMock
+
+    import database
 
     # Create mock engine whose begin() context manager raises on migration query
     mock_engine = MagicMock()
@@ -268,4 +272,3 @@ def test_database_migration_failure_raises_runtime_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="Database schema migration failed"):
         database.init_db()
-

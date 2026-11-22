@@ -381,7 +381,7 @@ hr {
   border-radius: 4px;
 }
 
-/* Cache pill state variants (M-09) */
+/* Cache pill state variants */
 .cache-pill.hit {
   background: #fef3c7;
   color: #b45309;
@@ -394,7 +394,7 @@ hr {
   border-color: #cbd5e1;
 }
 
-/* Web fallback banner (M-07) */
+/* Web fallback banner */
 .fallback-banner {
   background: #0f766e;
   color: #fff;
@@ -405,24 +405,24 @@ hr {
   font-weight: 600;
 }
 
-/* Answer pre-wrap container (M-07) */
+/* Answer pre-wrap container */
 .answer-text {
   white-space: pre-wrap;
 }
 
-/* No sources placeholder (M-07) */
+/* Empty sources state */
 .no-sources {
   color: #64748b;
   font-style: italic;
 }
 
-/* Source card web link (M-07) */
+/* Source card web link */
 .source-link {
   color: #4F46E5;
   text-decoration: underline;
 }
 
-/* Badge color variants (M-07) */
+/* Badge color variants */
 .badge-web {
   background: #0d9488;
   color: #fff;
@@ -438,7 +438,7 @@ hr {
   color: #fff;
 }
 
-/* URL snippet below source card (M-07) */
+/* URL snippet below source card */
 .url-snippet {
   font-size: 0.8rem;
   color: #4338CA;
@@ -455,7 +455,7 @@ hr {
   border-left-color: #4F46E5;
 }
 
-/* Inline style overrides moved to classes (M-08) */
+/* Utility layout and visibility classes */
 
 .checkbox-label--spaced {
   margin-top: 10px;

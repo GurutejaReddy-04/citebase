@@ -15,15 +15,15 @@ Tests:
 
 import os
 import sys
-import pytest
+
 from fastapi.testclient import TestClient
 
 # Put backend on sys.path
 sys.path.insert(0, os.path.abspath("backend"))
 
 import main
-from main import app
 from config import BOOTSTRAP_API_KEY
+from main import app
 
 TEST_API_KEY = BOOTSTRAP_API_KEY or "sk_test_fixture_master_key_internal_only"
 
@@ -282,12 +282,12 @@ def test_web_search_fallback_when_reranker_disabled_weak_semantic_incidental_lex
     )
     assert response.status_code == 200
     data = response.json()
-    assert data["fallback_triggered"] is True, "Incidental lexical overlap on semantically disjoint text must not suppress fallback"
+    assert data["fallback_triggered"] is True, (
+        "Incidental lexical overlap on semantically disjoint text must not suppress fallback"
+    )
     assert data["retrieval_mode"] in ("web_fallback", "blended")
     assert any(s["source_type"] == "web" for s in data["sources"])
     assert any(s.get("url") == "https://example.com/quantum-qubits" for s in data["sources"])
-
-
 
 
 def test_web_search_fallback_when_reranker_disabled_bm25_only_high_score_triggers_fallback(monkeypatch):
@@ -306,7 +306,7 @@ def test_web_search_fallback_when_reranker_disabled_bm25_only_high_score_trigger
             "chunk_id": "c_sparse_1",
             "score": 1.2,
             "dense_score": None,  # Dense search found no vector match
-            "bm25_score": 6.5,    # High raw BM25 score
+            "bm25_score": 6.5,  # High raw BM25 score
             "retrieval_channels": ["bm25"],
         }
     ]
@@ -334,7 +334,9 @@ def test_web_search_fallback_when_reranker_disabled_bm25_only_high_score_trigger
     )
     assert response.status_code == 200
     data = response.json()
-    assert data["fallback_triggered"] is True, "High raw BM25 score without dense vector corroboration must not suppress fallback"
+    assert data["fallback_triggered"] is True, (
+        "High raw BM25 score without dense vector corroboration must not suppress fallback"
+    )
     assert data["retrieval_mode"] in ("web_fallback", "blended")
     assert any(s["source_type"] == "web" for s in data["sources"])
     assert any(s.get("url") == "https://example.com/authoritative-answer" for s in data["sources"])
@@ -348,8 +350,8 @@ def test_delete_nonexistent_collection_error():
 
 def test_delete_collection_success():
     """Verify DELETE /collections/{name} successfully deletes an existing collection."""
-    from ingest import embed_and_store
     from database import SessionLocal
+    from ingest import embed_and_store
     from models import Tenant
 
     db = SessionLocal()
@@ -399,4 +401,3 @@ def test_health_endpoint():
         assert response.status_code == 200
         assert data["status"] == "ok"
         assert data["cache"] is True
-
