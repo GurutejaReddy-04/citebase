@@ -8,7 +8,7 @@ This directory contains static visual assets and screenshots embedded across the
 |---|---|---|---|
 | `swagger-ui.png` | 1280x960 | Live interactive OpenAPI / Swagger UI endpoints | `README.md` (API Reference) |
 | `frontend-ui.png` | 1280x850 | Live Document Intelligence web portal UI | `README.md` (Quick Start) |
-| `terminal.png` | 960x520 | Automated test suite execution (44/44 passed) & static analysis | `README.md` (Running Tests) |
+| `terminal.png` | 960x520 | Automated test suite execution & static analysis | `README.md` (Running Tests) |
 | `query-response.png` | 960x530 | Sample JSON response payload with bracketed citations | `README.md` (API Reference) |
 
 ---

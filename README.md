@@ -44,7 +44,7 @@ This site provides a quick overview of the project, links to the API documentati
 | **Embeddings** | HuggingFace `all-MiniLM-L6-v2` | Fast 384-dimensional dense semantic embeddings |
 | **Reranker** | Cross-Encoder `ms-marco-MiniLM-L-6-v2` | Full cross-attention query-document passage reranking |
 | **LLM Engine** | Google Gemini API (Configurable via `GEMINI_MODEL`, `google-genai` SDK) | Context-constrained generative synthesis with strict citation formatting and fallback refusal |
-| **Cache & Rate Limit** | Redis 7-Alpine / FakeRedis | Low-latency response caching and minute-bucket rate limiting |
+| **Cache & Rate Limit** | Redis 7-Alpine / FakeRedis | Low-latency response caching and ZSET sliding-window rate limiting |
 | **Web Fallback** | DuckDuckGo (`ddgs`) / Tavily REST API | Live web search augmentation for out-of-domain questions |
 | **PDF Extraction** | PyMuPDF (`fitz`) | Structure-aware header detection, breadcrumbs, and noise filtering |
 | **Containerization** | Docker & Docker Compose | Multi-container deployment with healthchecks and non-root execution |
@@ -59,7 +59,7 @@ This site provides a quick overview of the project, links to the API documentati
 CiteBase is built for multi-tenant applications. Data, caching, and rate limiting are fully isolated per tenant:
 
 - **Cryptographic Key Resolution:** Authentication is cryptographically tied to a Tenant ID via SHA-256 key hashing. Raw API keys are never stored; incoming requests are validated against stored hashes to extract the corresponding tenant context.
-- **Tenant-Scoped Storage:** Document records, ingestion task queues, vector embeddings in ChromaDB (`t_{tenant_id}_{collection}`), and sparse BM25 inverted indices are partitioned by tenant namespace. Tenants cannot access or discover assets belonging to other organizations.
+- **Tenant-Scoped Storage:** Document records, ingestion task queues, vector embeddings in ChromaDB (`t_{normalized_tid}_{collection}`), and sparse BM25 inverted indices are partitioned by tenant namespace. Tenants cannot access or discover assets belonging to other organizations.
 - **Developer Playground Interface:** The frontend API key input serves as a tenant-switching mechanism for development, QA, and evaluation purposes—analogous to the API key playgrounds provided by Stripe, Pinecone, and OpenAI. It allows evaluators to simulate distinct client tenants and verify strict data isolation without issuing manual terminal commands.
 - **Production Deployment Model:** In a production consumer deployment, this client-side input is replaced by OAuth2 or SSO authentication, with the API gateway or backend resolving tenant identity directly from the authenticated session context. See [SECURITY.md](SECURITY.md) for detailed architectural threat models and isolation guarantees.
 
@@ -98,11 +98,15 @@ Evaluated on a held-out, non-contaminated benchmark dataset of 25 structured que
 │   ├── chroma.py            # Thread-safe ChromaDB PersistentClient singleton
 │   ├── config.py            # Environment configuration & validation
 │   ├── database.py          # SQLAlchemy database engine, sessionmaker & init
+│   ├── embeddings.py        # Thread-safe HuggingFace embedding model singleton
+│   ├── exceptions.py        # Custom domain exception classes
 │   ├── generator.py         # Gemini prompt assembly, citation enforcement & retries
 │   ├── ingest.py            # Structure-aware PDF extraction, breadcrumbs & chunking
 │   ├── main.py              # FastAPI application, route handlers & latency middleware
 │   ├── models.py            # SQLAlchemy relational ORM models (Tenant, User, ApiKey, etc.)
-│   ├── rate_limiter.py      # Redis atomic TTL per-minute rate limiting middleware
+│   ├── ownership.py         # Fail-closed tri-state resource ownership resolver
+│   ├── rate_limiter.py      # Redis ZSET sliding-window rate limiting middleware
+│   ├── redis_client.py      # Centralized Redis client singleton with FakeRedis fallback
 │   ├── reranker.py          # Cross-Encoder candidate passage reranking & filtering
 │   ├── retriever.py         # Hybrid search fusion (Dense + BM25 via RRF)
 │   ├── tasks.py             # Background worker for asynchronous document ingestion
@@ -112,19 +116,28 @@ Evaluated on a held-out, non-contaminated benchmark dataset of 25 structured que
 │   ├── styles.css           # Modern CSS styling with badge & pill classes
 │   └── app.js               # Reactive frontend logic, task polling & dynamic rendering
 ├── tests/
-│   ├── test_api.py          # API route verification & error path test suite
-│   ├── test_async_ingest.py # Asynchronous upload polling & staleness test suite
-│   ├── test_cache.py        # Redis caching, TTL, and tenant isolation test suite
-│   ├── test_multi_tenancy.py# Namespace scoping & rate limiter test suite
-│   └── eval/                # 25-question evaluation framework & benchmark runner
-├── Dockerfile               # Multi-stage container with non-root user (appuser)
+│   ├── test_api.py                  # API route verification & error path test suite
+│   ├── test_async_ingest.py         # Asynchronous upload polling & staleness test suite
+│   ├── test_auth_rbac.py            # Config guards, admin RBAC, FK integrity & DB pool tests
+│   ├── test_bm25_ownership.py       # BM25 lock isolation, sidecar & ownership resolver tests
+│   ├── test_cache.py                # Redis caching, TTL, and tenant isolation test suite
+│   ├── test_cache_and_rate_limit.py # Versioned O(1) cache & ZSET sliding-window tests
+│   ├── test_container.py            # 2-stage Dockerfile & Docker Compose hardening tests
+│   ├── test_edge_cases.py           # Edge-case and exception handling unit tests
+│   ├── test_health_and_redis.py     # Redis cooldown reconnect & /health 200/503 status tests
+│   ├── test_ingest_safety.py        # PDF upload validation & atomic ingestion task tests
+│   ├── test_multi_tenancy.py        # Namespace scoping & rate limiter test suite
+│   ├── test_query_resilience.py     # Chroma filters, embeddings singleton & /query DB lifecycle tests
+│   ├── test_retrieval.py            # Hybrid retrieval and RRF fusion unit tests
+│   └── eval/                        # 25-question evaluation framework & benchmark runner
+├── Dockerfile               # 2-stage container build with non-root user (appuser, UID 10001)
 ├── docker-compose.yml       # Reference three-tier stack orchestration (API, Postgres, Redis)
 ├── requirements.txt         # Pinned Python dependencies with CPU-optimized PyTorch
 ├── requirements-dev.txt     # Development & testing dependencies (pytest, httpx, coverage)
 ├── .env.example             # Comprehensive environment configuration template
 ├── .dockerignore            # Build context exclusions
 ├── .gitignore               # Repository file exclusions
-├── scripts/                 # Server lifecycle & operational utility scripts (stop.ps1, stop.sh)
+├── scripts/                 # Operational & benchmark scripts (benchmark_cache.py, stop.ps1, stop.sh)
 ├── EVALUATION_REPORT.md     # Detailed evaluation benchmarks and latency profiles
 └── LICENSE                  # MIT License
 ```
@@ -143,6 +156,7 @@ cp .env.example .env
 | `ENV` | `development` | Deployment environment (`development` or `production`) |
 | `AUTH_ENABLED` | `true` | Enforce API key authentication |
 | `DATABASE_URL` | `sqlite:///./data/app.db` | PostgreSQL URL for Docker/Prod or SQLite for local dev |
+| `REDIS_PASSWORD` | — | Password for Redis authentication (`--requirepass`) in Docker Compose |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL for caching and rate limits |
 | `BOOTSTRAP_API_KEY` | `your_bootstrap_api_key_here` | Initial bootstrap master API key (required in production) |
 | `DEFAULT_RATE_LIMIT_RPM` | `60` | Default request quota per minute per key |
@@ -154,6 +168,7 @@ cp .env.example .env
 | `WEB_SEARCH_FALLBACK_THRESHOLD` | `0.35` | Minimum rerank score before triggering web fallback |
 | `CHROMA_PATH` | `chroma_db` | Persistent ChromaDB storage directory |
 | `UPLOAD_DIR` | `data/uploaded_docs` | Temporary upload directory for PDF processing |
+| `BM25_PATH` | `data/bm25_indices` | Persistent storage directory for BM25 sparse index JSON files |
 | `ENABLE_RERANKER` | `true` | Enable Cross-Encoder candidate reordering |
 | `RERANKER_MODEL` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Sentence-transformers reranking model |
 | `MIN_RELEVANCE_SCORE` | `0.20` | Minimum score to retain chunk in prompt context |
@@ -165,7 +180,7 @@ cp .env.example .env
 
 ## Quick Start
 
-### Option A: Docker Compose (Recommended)
+### Docker Compose (Recommended)
 
 Starts the complete multi-container reference stack (PostgreSQL + Redis + API):
 
@@ -177,7 +192,7 @@ Verify service health:
 ```bash
 docker compose ps
 ```
-All three services (`rag_postgres`, `rag_redis`, `rag_api`) will show status `healthy`.
+All three services (`citebase-postgres`, `citebase-redis`, `citebase-api`) will show status `healthy`.
 
 Access the application:
 - Web Interface: [http://localhost:8000](http://localhost:8000) or open `frontend/index.html`
@@ -186,7 +201,7 @@ Access the application:
 
 ![CiteBase Document Intelligence Portal](docs/images/frontend-ui.png)
 
-### Option B: Local Python Environment
+### Local Python Environment
 
 ```bash
 # 1. Create and activate virtual environment
@@ -220,7 +235,7 @@ All requests (except `/health`) require the `X-API-Key` authentication header.
 | `DELETE` | `/collections/{name}` | Delete a collection and its vector/BM25 indices | Yes |
 | `POST` | `/reset` | Wipe all collections belonging to the calling tenant | Yes |
 | `POST` | `/admin/api-keys` | Provision a new API key with custom rate limits | Yes (Admin) |
-| `GET` | `/admin/api-keys` | List active API keys and usage quotas for current tenant | Yes |
+| `GET` | `/admin/api-keys` | List active API keys and usage quotas for current tenant | Yes (Admin) |
 | `GET` | `/health` | Liveness check reporting API, database, and cache status | No |
 
 ### Grounded Query Response Sample
@@ -231,7 +246,7 @@ All requests (except `/health`) require the `X-API-Key` authentication header.
 
 ## Running Tests
 
-Run the full automated test suite (44 tests covering endpoints, multi-tenancy, async ingestion, caching, edge cases, and hybrid retrieval):
+Run the automated test suite covering API endpoints, multi-tenancy, async ingestion, caching, security hardening, containerization, edge cases, and hybrid retrieval:
 
 ```bash
 pytest tests/ -v

@@ -2,7 +2,7 @@
 
 **Generated:** 2026-08-26 17:55:41  
 **Benchmark Set:** 25 Held-Out, Non-Contaminated Questions  
-**Evaluation Target:** Production RAG Document Intelligence API (Track 1)  
+**Evaluation Target:** Production RAG Document Intelligence API  
 **Environment:** Python 3.10 / PyTorch / CPU (8 Cores, 16 Threads, 16 GB RAM)
 
 ---
@@ -25,7 +25,7 @@ Comparative evaluation of the complete retrieval stack on **25 fresh, un-used qu
 
 ## 2. Latency & Fallback Observations
 
-Web search fallback adds significant latency (approx 4-6 seconds). Future improvements include adding Redis caching and switching to direct search APIs.
+Note: These latency measurements reflect the pre-caching baseline prior to integrating tenant-scoped Redis query caching (see `scripts/benchmark_cache.py` for post-cache hit latency benchmarks). Web search fallback adds significant uncached latency (approx 4-6 seconds); switching to direct search APIs remains an option for uncached web lookups.
 
 ---
 

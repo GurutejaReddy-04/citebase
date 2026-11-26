@@ -16,7 +16,7 @@ flowchart TD
     Gateway["Reverse Proxy / API Gateway (TLS Termination, OAuth2 / OIDC)"]
     API["CiteBase FastAPI Backend (appuser, UID 10001)"]
     Postgres[("PostgreSQL 16 (Auth, Relational Metadata, Audit)")]
-    Chroma[("ChromaDB Vector Store (t_{tenant_id}_{collection})")]
+    Chroma[("ChromaDB Vector Store (t_{normalized_tid}_{collection})")]
     Redis[("Redis 7 (Tenant-Scoped Cache & Rate Limiting)")]
     LLM["External LLM Provider (Google Gemini API / TLS)"]
 
@@ -24,7 +24,7 @@ flowchart TD
     Gateway -->|Authenticated / Scoped Request| API
     API -->|SHA-256 Hash Lookup| Postgres
     API -->|Tenant-Scoped Vector Queries| Chroma
-    API -->|Tenant-Keyed Cache & Token Bucket| Redis
+    API -->|Tenant-Keyed Cache & ZSET Sliding Window| Redis
     API -->|Context-Constrained Prompt| LLM
 ```
 
@@ -38,7 +38,7 @@ flowchart TD
 ### Threat Vectors & Mitigations
 | Threat Vector | Potential Impact | CiteBase Architectural Mitigation |
 |:---|:---|:---|
-| **Cross-Tenant Data Leakage** | Tenant B discovers or queries Tenant A documents. | Cryptographic tenant resolution from SHA-256 key hash; strict runtime namespacing of vector collections (`t_{tenant_id[:12]}_{coll}`), BM25 indices, and Redis cache keys. |
+| **Cross-Tenant Data Leakage** | Tenant B discovers or queries Tenant A documents. | Cryptographic tenant resolution from SHA-256 key hash; strict runtime namespacing of vector collections (`t_{normalized_tid}_{coll}` with dot-delimited hash-tailing above 63 chars), BM25 indices, and Redis cache keys. |
 | **API Key Brute-Force / Enumeration** | Attacker guesses high-entropy API keys. | Keys generated with 256 bits of entropy (`secrets.token_urlsafe(32)`); constant-time SHA-256 lookup; Redis sliding-window rate limiting per key. |
 | **Plaintext Credential Compromise** | Database backup leak exposes raw API keys. | Plaintext keys are **never stored**. Only irreversible SHA-256 hashes are persisted in PostgreSQL. |
 | **Application-Level XSS Exposure** | Injected JavaScript reads long-lived browser credentials. | Frontend playground migrates away from persistent `localStorage` to ephemeral `sessionStorage` scoped strictly to the active tab. |
@@ -86,7 +86,7 @@ sequenceDiagram
 ### 4.1 Relational Database Partitioning
 Every entity in PostgreSQL (`DocumentRecord`, `IngestionTask`, `QueryLog`, `ApiKey`) enforces foreign-key linkage to a specific `tenant_id`. Application queries strictly enforce tenant scoping:
 ```sql
-SELECT * FROM document_records WHERE tenant_id = :tenant_id AND collection_name = :coll;
+SELECT * FROM documents WHERE tenant_id = :tenant_id AND collection_name = :coll;
 ```
 
 ### 4.2 Vector Database Namespacing & Tenant Isolation (ChromaDB)
@@ -94,12 +94,13 @@ To prevent cross-tenant vector contamination in ChromaDB, collections are dynami
 ```python
 def get_scoped_collection_name(self, raw_collection_name: str) -> str:
     clean_name = raw_collection_name.strip()
-    direct = f"t_{self.tenant_id}_{clean_name}"
+    tid = self.normalized_tid
+    direct = f"t_{tid}_{clean_name}"
     if len(direct) <= 63:
         return direct
     # Genuinely disjoint encoding scheme:
     # Client names cannot contain '.', so dot-separated hash-tailing is mathematically disjoint from all uncompressed names.
-    prefix_base = f"t_{self.tenant_id}_"
+    prefix_base = f"t_{tid}_"
     budget = 63 - len(prefix_base) - 1
     hash_len = min(16, max(8, budget))
     name_hash = hashlib.sha256(clean_name.encode("utf-8")).hexdigest()[:hash_len]
@@ -107,7 +108,7 @@ def get_scoped_collection_name(self, raw_collection_name: str) -> str:
     if prefix_budget > 0:
         prefix = clean_name[:prefix_budget].rstrip("_-") or clean_name[:prefix_budget]
         return f"{prefix_base}{prefix}.{name_hash}"
-    return f"t_{self.tenant_id}.{name_hash}"
+    return f"t_{tid}.{name_hash}"
 ```
 Client names are canonicalized and validated at the API boundary (lowercase alphanumeric with `_` and `-`, 3–45 characters), preserving backward compatibility for legacy naming schemas. Total internal collection name length strictly satisfies ChromaDB's 63-character limit across all tenants (including long-named seeded tenants like `default_tenant_id`).
 
@@ -124,12 +125,12 @@ Client names are canonicalized and validated at the API boundary (lowercase alph
 Collection deletion (`DELETE /collections/{name}`) and tenant reset (`POST /reset`) execute physical vector removal in ChromaDB and sparse index deletion on disk before modifying database state:
 1. **Specific Missing-Collection Recognition:** `ValueError` from ChromaDB is only treated as "already deleted" if the exception specifically confirms the collection is absent (`"does not exist"`). Any unrecognized `ValueError` or unexpected deletion error raises HTTP 500 and halts deletion.
 2. **Comprehensive BM25 Cleanup (.json & legacy .pkl):** Existence checks and cleanup routines inspect both active `.json` and legacy `.pkl` index files. File-removal exceptions during BM25 index deletion (`delete_bm25_index`) are propagated to the API boundary as HTTP 500 (`"Incomplete collection deletion: failed to remove persistent BM25 index"`), preventing silent retention of plaintext chunks.
-3. **Orphaned BM25 Sidecar Ownership Verification:** BM25 files record root-level `tenant_id` metadata. In the event of orphaned BM25 files (vector collection deleted but sparse index retained on disk), `DELETE /collections/{name}` inspects disk sidecars (`get_bm25_file_tenant_id`) and relational database records. Deletion is rejected with HTTP 404 (`CollectionNotFoundError`) if ownership belongs to another tenant or cannot be verified when `doc_count == 0`.
+3. **Orphaned BM25 Sidecar Ownership Verification:** BM25 files record root-level `tenant_id` metadata. In the event of orphaned BM25 files (vector collection deleted but sparse index retained on disk), `DELETE /collections/{name}` inspects disk sidecars (`inspect_bm25_sidecar` via `resolve_bm25_file_ownership`) and relational database records. Deletion is rejected with HTTP 404 (`CollectionNotFoundError`) if ownership belongs to another tenant or cannot be verified when `doc_count == 0`.
 4. **Tenant Reset Atomicity (`/reset`):** `/reset` tracks deletion status per collection. For collections lacking metadata, relational ownership is verified fail-closed. If physical deletion in ChromaDB or BM25 fails for any collection, its relational `DocumentRecord` rows are preserved, and HTTP 500 is returned reporting incomplete reset.
 5. **Relational Record Consistency:** Relational `DocumentRecord` rows in PostgreSQL/SQLite are only deleted after both ChromaDB vector deletion and BM25 index file deletion have definitively succeeded. If any failure occurs, relational records remain intact, preserving consistent state and enabling safe retries.
 
 **Fail-Closed Query Isolation on Missing Ownership Metadata:**
-When ChromaDB collection metadata lacks explicit `tenant_id` ownership (e.g. from third-party or legacy ingestion), `is_collection_accessible_to_tenant()` strictly evaluates foreign relational records first. If any other tenant owns documents under that logical collection name, access is denied immediately (`False`), preventing shared chunk leakage. Ingestion (`embed_and_store`) strictly fails with `RuntimeError` if collection ownership metadata cannot be established, eliminating unowned collections.
+When ChromaDB collection metadata lacks explicit `tenant_id` ownership (e.g. from third-party or legacy ingestion), `resolve_chroma_collection_ownership()` strictly requires positive relational `DocumentRecord` proof for the calling tenant and verifies that no foreign tenant claims the physical collection name; otherwise it evaluates to `ResourceOwnership.UNKNOWN` or `ResourceOwnership.FOREIGN`, denying access fail-closed and preventing shared chunk leakage. Ingestion (`embed_and_store`) strictly fails with `RuntimeError` if collection ownership metadata cannot be established, eliminating unowned collections.
 
 **Pre-Migration v6 Namespace Compatibility:**
 To maintain continuous access for collections created under prior v6 naming schemes (where tenant IDs > 32 characters were unhashed for 33–36 characters or used `tid[:24] + sha256[:8]`), `TenantContext.get_pre_migration_scoped_collection_name()` provides a dedicated compatibility resolver. Collections created under this scheme remain fully discoverable via `GET /collections`, queryable via `POST /query`, and deletable via `DELETE /collections/{name}`.
@@ -141,14 +142,14 @@ To support existing installations without orphaning pre-migration data, legacy c
 - Even if a modern tenant's 32-character UUID shares its first 12 characters with an older legacy tenant, the modern tenant cannot resolve, query, or delete the legacy tenant's collections via `/query` or `DELETE /collections/{name}`.
 
 ### 4.3 Sparse Keyword Index Isolation (BM25)
-BM25 sparse indices are saved atomically on disk using paths scoped strictly by the internal collection identifier:
-`{CHROMA_PATH}/{scoped_collection_name}_bm25.json`
+BM25 sparse indices are saved atomically on disk under `BM25_PATH` (default `data/bm25_indices`, or `/app/data/bm25_indices` in Docker) using paths scoped strictly by the internal collection identifier:
+`{BM25_PATH}/{scoped_collection_name}_bm25.json`
 Tenant collections cannot access, read, or overwrite index files belonging to other organizations.
 
 ### 4.4 Cache Partitioning (Redis)
-All Redis response cache keys are strictly namespaced by tenant ID and include all result-affecting query options:
-`rag_cache:{tenant_id}:{query_sha256}`
-The cache key hashes the normalized question, target collections, metadata filters, reranker state, web-fallback toggle, and web search provider. Even if Tenant A and Tenant B ask the exact same question against their own collections, Tenant B will **never** receive Tenant A's cached response.
+All Redis response cache keys are strictly namespaced by tenant ID, monotonic version epoch (`rag_cache:ver:{tenant_id}`), and all result-affecting query options:
+`rag_cache:{tenant_id}:v{cache_version}:{query_sha256_32}`
+The cache key hashes the normalized question, target collections, metadata filters, reranker state, web-fallback toggle, and web search provider. Tenant-wide invalidation increments `rag_cache:ver:{tenant_id}` in O(1), and even if Tenant A and Tenant B ask the exact same question against their own collections, Tenant B will **never** receive Tenant A's cached response.
 
 ### 4.5 Unified Resource Ownership Architecture & Strict Fail-Closed Resolution Contract
 To eliminate ad-hoc, route-specific tenant checks and provide a single authoritative boundary across all endpoints (`/upload`, `/query`, `GET /collections`, `DELETE /collections/{name}`, `POST /reset`), CiteBase implements a unified ownership resolver (`backend/ownership.py`):
@@ -207,16 +208,17 @@ To rotate credentials without downtime:
 
 ## 6. Rate Limiting & Abuse Prevention
 
-CiteBase utilizes Redis sliding-window token counters to enforce tenant quotas (`rate_limit_rpm`):
-- **Per-Key Scoping:** Rate limits are tracked per active API key ID: `rate_limit:{api_key_id}:{current_minute}`.
+CiteBase utilizes Redis ZSET sliding windows over a continuous 60-second window (65-second key TTL) to enforce tenant quotas (`rate_limit_rpm`):
+- **Per-Key Scoping:** Rate limits are tracked per active API key ID (falling back to `key_prefix` if unset) using the ZSET key `ratelimit:{api_key_id}`.
 - **HTTP 429 Response:** Exceeded quotas return HTTP 429 with informative response headers:
   ```http
   HTTP/1.1 429 Too Many Requests
   Retry-After: 60
   X-RateLimit-Limit: 60
   X-RateLimit-Remaining: 0
+  X-RateLimit-Reset: 1735689660
   ```
-- **Fail-Open In-Memory Fallback:** If Redis is temporarily unreachable, the rate limiter falls back to an in-memory dictionary counter with logged warnings, preventing service interruption while continuing to monitor burst anomalies.
+- **Fail-Open In-Memory Fallback:** If Redis is temporarily unreachable, the rate limiter falls back to a thread-safe bounded `deque` sliding-window store with expired-key eviction and logged warnings, preventing service interruption while continuing to enforce quotas.
 
 ---
 
@@ -228,8 +230,7 @@ Allowed origins are configured strictly via environment variables (`ALLOWED_ORIG
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 ```
@@ -254,17 +255,18 @@ Wildcard `*` origins are strictly prohibited in production configurations.
 In production mode (`ENV=production`):
 - CiteBase validates that `BOOTSTRAP_API_KEY` is not empty and is not set to any disallowed default or template placeholder.
 - If an insecure or placeholder key is detected, the application halts startup immediately with an `EnvironmentError`, refusing to expose the service.
-- Docker Compose files enforce mandatory variable presence (`${POSTGRES_PASSWORD:?Error...}`), preventing silent fallbacks to known public passwords.
+- Docker Compose files enforce mandatory variable presence (`${POSTGRES_PASSWORD:?Error...}`, `${REDIS_PASSWORD:?Error...}`), preventing silent fallbacks to known public passwords.
 
 ### 8.2 Container Security
-The production Docker container implements enterprise container security best practices:
-- **Non-Root Execution:** Runs under dedicated unprivileged user `appuser` (UID 10001, GID 10001).
-- **Multi-Stage Build:** Build tools (gcc, g++, make) are purged from the final runtime image.
+The production Docker container and Compose stack implement enterprise container security best practices:
+- **Non-Root Execution:** Runs under dedicated unprivileged user `appuser` with explicit UID/GID (`groupadd -g 10001 appuser && useradd ... -u 10001 -g 10001 appuser`).
+- **2-Stage Build:** Stage 1 (`builder`) installs `build-essential` and `libpq-dev` to compile wheels into `/install`; Stage 2 (`runtime`) copies `/install` to `/usr/local` with only `curl` and `libpq5`, keeping `build-essential` and `libpq-dev` out of the final runtime image.
+- **Loopback Binding & Redis Auth:** `docker-compose.yml` binds PostgreSQL (`127.0.0.1:5432:5432`) and Redis (`127.0.0.1:6379:6379`) strictly to host loopback, enforces Redis `--requirepass`, and supplies `REDISCLI_AUTH` via environment for `redis-cli ping` healthchecks without exposing credentials on CLI arguments.
 - **Automated Healthchecks:** Healthchecks periodically verify `/health` endpoint, PostgreSQL connectivity, and Redis responsiveness.
 
 ---
 
-## 9. Security Advisory & Historical Credential Disclosure (Option A)
+## 9. Security Advisory & Historical Credential Disclosure
 
 > [!IMPORTANT]
 > **Historical Credential Notice**:
@@ -272,12 +274,12 @@ The production Docker container implements enterprise container security best pr
 > - **Operational Status:** This placeholder was strictly a local development template value and was **never** connected to or valid on any external production system.
 > - **Eradication:** The credential-shaped placeholder has been completely purged from all active tracked repository files (`.env.example`, `docker-compose.yml`, `frontend/app.js`, `frontend/index.html`, `README.md`, `tests/conftest.py`).
 > - **Fail-Closed Block:** The backend configuration in `backend/config.py` enforces fail-closed validation (`is_insecure_bootstrap_key()`), permanently blocking startup if development placeholders or template values are supplied when `ENV=production`.
-> - **Git History Notice:** To maintain downstream Git clone integrity and preserve immutable commit SHAs on `main` without destructive force-pushes, historical commits are preserved under Option A. Full-history scanners (e.g. GitGuardian) will flag the historical ancestor commit, but active repository trees contain zero active credentials or literal tokens.
+> - **Git History Notice:** To maintain downstream Git clone integrity and preserve immutable commit SHAs on `main` without destructive force-pushes, historical commits are preserved intact. Full-history scanners (e.g. GitGuardian) will flag the historical ancestor commit, but active repository trees contain zero active credentials or literal tokens.
 
 ---
 
 ## 10. Reporting a Vulnerability
 
 If you discover a potential security vulnerability within CiteBase, please report it responsibly:
-- **Email:** security-reports@citebase.dev (or contact repository maintainer [GurutejaReddy-04](https://github.com/GurutejaReddy-04))
+- **GitHub Security Advisories:** Report privately via [GitHub Security Advisories](https://github.com/GurutejaReddy-04/citebase/security/advisories), or contact repository maintainer Guruteja Reddy N ([GurutejaReddy-04](https://github.com/GurutejaReddy-04)).
 - **Disclosure Policy:** We request that you provide reasonable time for investigation and remediation before public disclosure. We commit to acknowledging receipt within 48 hours and providing regular remediation status updates.
